@@ -83,3 +83,23 @@ fn test_data_line() {
         }
     }
 }
+
+#[test]
+fn deserialize_rejects_length_beyond_data() {
+    #[derive(Serialize)]
+    struct QVectorSerde {
+        data: Box<[DataLine]>,
+        position: usize,
+    }
+
+    let bytes = bincode::serialize(&QVectorSerde {
+        data: Box::new([]),
+        position: 2,
+    })
+    .unwrap();
+    assert!(bincode::deserialize::<QVector>(&bytes).is_err());
+
+    let qv: QVector = [0u8, 1, 2, 3].into_iter().collect();
+    let bytes = bincode::serialize(&qv).unwrap();
+    assert_eq!(bincode::deserialize::<QVector>(&bytes).unwrap(), qv);
+}

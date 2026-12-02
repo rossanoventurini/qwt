@@ -12,7 +12,7 @@ use mem_dbg::{MemDbg, MemSize};
 use num_traits::int::PrimInt;
 use num_traits::AsPrimitive;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 // A quad vector is made of `DataLine`s. Each line consists of
 // four u128, so each `DataLine` is 512 bits and fits in a cache line.
@@ -130,10 +130,30 @@ impl RankQuad for DataLine {
 
 // The trait SelectQuad is not implemented because RSSupport needs to it by hand :-)
 
-#[derive(Clone, Default, Eq, PartialEq, Serialize, MemSize, MemDbg, Deserialize, Debug)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, MemSize, MemDbg, Debug)]
 pub struct QVector {
     data: Box<[DataLine]>,
     position: usize,
+}
+
+impl<'de> Deserialize<'de> for QVector {
+    /// Checks that the length fits in the stored data, so that safe accesses
+    /// to a deserialized `QVector` cannot read out of bounds.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct QVectorSerde {
+            data: Box<[DataLine]>,
+            position: usize,
+        }
+
+        let QVectorSerde { data, position } = QVectorSerde::deserialize(deserializer)?;
+        if !position.is_multiple_of(2) || position > data.len().saturating_mul(512) {
+            return Err(serde::de::Error::custom(
+                "QVector length exceeds its data storage",
+            ));
+        }
+        Ok(Self { data, position })
+    }
 }
 
 impl QVector {
