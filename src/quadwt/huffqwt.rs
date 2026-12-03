@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     utils::stable_partition_of_4_with_codes, AccessUnsigned, OccsRangeUnsigned, QVectorBuilder,
-    RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, MAX_QUAD_LEVELS,
+    RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, WTSupport, MAX_QUAD_LEVELS,
 };
 
 use super::{prefetch_support::PrefetchSupport, RSforWT};
@@ -38,6 +38,9 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
     phantom_data: PhantomData<T>,
     prefetch_support: Option<Vec<PrefetchSupport>>,
 }
+
+mod hqwb;
+pub use hqwb::HqwtView;
 
 struct LenInfo(usize, u32); //symbol, len
 
@@ -236,7 +239,14 @@ where
             phantom_data: PhantomData,
         }
     }
+}
 
+impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
+where
+    T: WTIndexable,
+    usize: AsPrimitive<T>,
+    RS: WTSupport,
+{
     /// Returns the length of the indexed sequence.
     ///
     /// # Examples
@@ -573,7 +583,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> AccessUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = T;
 
@@ -676,7 +686,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> OccsRangeUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Iter<'a>
         = HuffOccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
@@ -692,12 +702,12 @@ where
     fn occs_range<R: RangeBounds<usize>>(&self, range: R) -> Option<Self::Iter<'_>> {
         let start = match range.start_bound() {
             Bound::Included(start) => *start,
-            Bound::Excluded(start) => *start + 1,
+            Bound::Excluded(start) => start.checked_add(1)?,
             Bound::Unbounded => 0,
         };
 
         let end = match range.end_bound() {
-            Bound::Included(end) => *end + 1,
+            Bound::Included(end) => end.checked_add(1)?,
             Bound::Excluded(end) => *end,
             Bound::Unbounded => self.n,
         };
@@ -752,7 +762,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> Iterator
     for HuffOccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
 where
     T: WTIndexable,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = (T, usize);
 
@@ -807,7 +817,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> RankUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the rank of `symbol` up to position `i` **excluded**.
     ///
@@ -897,7 +907,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> SelectUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the position of the `i+1`-th occurrence of symbol `symbol`.
     ///
@@ -922,7 +932,10 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if symbol.as_() >= self.codes_encode.len() || self.codes_encode[symbol.as_()].len == 0 {
+        if i >= self.n
+            || symbol.as_() >= self.codes_encode.len()
+            || self.codes_encode[symbol.as_()].len == 0
+        {
             return None;
         }
 
@@ -996,7 +1009,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
@@ -1020,7 +1033,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
