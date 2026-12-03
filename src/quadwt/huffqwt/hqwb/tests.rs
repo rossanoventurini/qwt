@@ -60,6 +60,24 @@ fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u
             owned.rank(symbol, view.len())
         );
         assert_eq!(view.select(symbol, count), None);
+        let (cursor, owned_cursor) = (view.select_cursor(symbol), owned.select_cursor(symbol));
+        if count == 0 {
+            assert!(cursor.is_none() && owned_cursor.is_none());
+            continue;
+        }
+        let mut cursor = cursor.unwrap();
+        let mut owned_cursor = owned_cursor.unwrap();
+        assert_eq!(cursor.len(), count);
+        assert_eq!(owned_cursor.len(), count);
+        let positions = data.iter().enumerate().filter(|&(_, &v)| v == symbol);
+        for (i, (position, _)) in positions.enumerate() {
+            assert_eq!(cursor.next(), Some(position));
+            assert_eq!(owned_cursor.next(), Some(position));
+            assert_eq!(view.select(symbol, i), Some(position));
+            assert_eq!(cursor.len(), count - i - 1);
+        }
+        assert_eq!(cursor.next(), None);
+        assert_eq!(owned_cursor.next(), None);
     }
     for range in [0..0, 255..513, 511..8193, 8192..data.len()] {
         let mut actual: Vec<_> = view.occs_range(range.clone()).unwrap().collect();
@@ -144,5 +162,6 @@ fn opens_empty_huff_tree() {
     assert_eq!(view.get(0), None);
     assert_eq!(view.rank(0, 0), None);
     assert_eq!(view.select(0, 0), None);
+    assert!(view.select_cursor(0).is_none());
     assert_eq!(view.occs_range(..).unwrap().next(), None);
 }

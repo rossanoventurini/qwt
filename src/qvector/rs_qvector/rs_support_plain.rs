@@ -233,6 +233,49 @@ impl<const B_SIZE: usize> RSSupportPlain<B_SIZE> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn borrowed_select_after_matches_scalar_across_long_gaps() {
+    use super::{RSQVector, SliceRSQVector};
+    use crate::{SelectQuad, WTSupport};
+
+    fn check<const B: usize>() {
+        let positions = [5, 130, 256, 3_001, 9_000, 9_004];
+        let mut data = vec![1u8; 9_005];
+        for pos in positions {
+            data[pos] = 0;
+        }
+        let owned: RSQVector<RSSupportPlain<B>> = data.into_iter().collect();
+        let borrowed = SliceRSQVector::<B>::from_slices(
+            owned.qv.len(),
+            &owned.qv.data,
+            &owned.rs_support.superblocks,
+            owned
+                .rs_support
+                .select_samples
+                .each_ref()
+                .map(|s| s.as_ref()),
+            owned.n_occs_smaller,
+        )
+        .unwrap();
+        for (prev_i, &prev) in positions.iter().enumerate() {
+            for i in 0..=positions.len() {
+                assert_eq!(
+                    borrowed.select_after(0, i, prev, prev_i),
+                    positions.get(i).copied()
+                );
+                assert_eq!(
+                    borrowed.select_after(0, i, prev, prev_i),
+                    owned.select(0, i)
+                );
+            }
+        }
+    }
+
+    check::<256>();
+    check::<512>();
+}
+
 impl<'a, const B: usize> RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]> {
     #[cfg(test)]
     pub(super) fn payloads(&self) -> (&'a [SuperblockPlain], [&'a [u32]; 4]) {

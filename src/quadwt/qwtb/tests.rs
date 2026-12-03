@@ -119,6 +119,49 @@ fn block_256_fixture_ends_at_superblock_boundary() {
 }
 
 #[test]
+fn select_cursor_matches_source_and_owned() {
+    use crate::{WTSupport, QWT256};
+
+    fn check<const B: usize, RS: WTSupport>(
+        view: QwtView<'_, u8, B>,
+        owned: QWaveletTree<u8, RS>,
+        source: &[u8],
+    ) {
+        for symbol in 0..=view.sigma {
+            let mut borrowed = view.select_cursor(symbol).unwrap();
+            let mut owned_cursor = owned.select_cursor(symbol).unwrap();
+            let positions = source.iter().enumerate().filter(|&(_, &v)| v == symbol);
+            let count = positions.clone().count();
+            assert_eq!(borrowed.len(), count);
+            assert_eq!(owned_cursor.len(), count);
+            for (i, (position, _)) in positions.enumerate() {
+                assert_eq!(borrowed.next(), Some(position));
+                assert_eq!(owned_cursor.next(), Some(position));
+                assert_eq!(view.select(symbol, i), Some(position));
+                assert_eq!(borrowed.len(), count - i - 1);
+            }
+            assert_eq!(borrowed.next(), None);
+            assert_eq!(owned_cursor.next(), None);
+        }
+        assert!(view.select_cursor(view.sigma + 1).is_none());
+    }
+
+    static BYTES_256: Aligned<864> = Aligned(*include_bytes!("plain-256-v1.qwtb"));
+    let source: Vec<u8> = (0..4).cycle().take(2048).collect();
+    check(
+        QwtView::<u8>::from_bytes(&BYTES_256.0).unwrap(),
+        QWT256::from(source.clone()),
+        &source,
+    );
+    let source = fixture_input();
+    check(
+        View::from_bytes(&BYTES.0).unwrap(),
+        QWT512::from(source.clone()),
+        &source,
+    );
+}
+
+#[test]
 fn empty_view_has_no_levels_and_handles_queries() {
     let mut bytes = [0; HEADER];
     bytes[..8].copy_from_slice(b"QWTB\x01\x00\x01\x01");
@@ -128,4 +171,5 @@ fn empty_view_has_no_levels_and_handles_queries() {
     assert_eq!(view.rank(0, 0), Some(0));
     assert_eq!(unsafe { view.rank_prefetch_unchecked(0, 0) }, 0);
     assert_eq!(view.select(0, 0), None);
+    assert!(view.select_cursor(0).is_none());
 }

@@ -239,7 +239,14 @@ where
             phantom_data: PhantomData,
         }
     }
+}
 
+impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
+where
+    T: WTIndexable,
+    usize: AsPrimitive<T>,
+    RS: WTSupport,
+{
     /// Iterates the positions of `symbol` in ascending order without allocating.
     ///
     /// Returns `None` if the symbol is absent, including in an empty tree.

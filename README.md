@@ -273,7 +273,9 @@ Use `QwtView::<u32>::from_bytes(bytes)` for a plain QWTB v1 index or
 `HqwtView::<u32>::from_bytes(bytes)` for a Huffman HQWB v1 index. Both use
 256-symbol blocks by default; specify `512` as the second type argument for a
 512-symbol index. The symbol type must match the file. The views support the
-same access, rank, and select traits as the owned trees.
+same access, rank, and select traits as the owned trees. Both views also
+support `select_cursor(symbol)` to iterate matching positions in ascending
+order with an exact remaining length, without allocating or copying payloads.
 
 These readers require little-endian hosts and aligned bytes, as provided by a
 whole-file memory map. Keep the mapping immutable and untruncated for the life

@@ -220,7 +220,14 @@ where
             },
         }
     }
+}
 
+impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> QWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
+where
+    T: WTIndexable,
+    usize: AsPrimitive<T>,
+    RS: WTSupport,
+{
     /// Iterates the positions of `symbol` in ascending order without allocating.
     ///
     /// Returns `None` for an empty tree or a symbol above the largest stored
