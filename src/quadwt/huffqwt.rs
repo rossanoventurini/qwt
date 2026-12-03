@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     fmt::Debug,
     marker::PhantomData,
     ops::{Bound, Range, RangeBounds},
@@ -42,16 +41,18 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
 struct LenInfo(usize, u32); //symbol, len
 
 #[allow(clippy::identity_op)]
-fn craft_wm_codes(freq: &mut HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCode> {
+fn craft_wm_codes(lengths: &[(usize, u32)], sigma: usize) -> Vec<PrefixCode> {
     // count size of the alphabet
-    let alph_size = freq.iter().count();
+    let alph_size = lengths.len();
 
-    let mut f = freq
+    let mut f = lengths
         .iter()
-        .map(|(&k, &v)| LenInfo(k, v * 2)) // each fragment is 2 bits
+        .map(|&(k, v)| LenInfo(k, v * 2)) // each fragment is 2 bits
         .collect::<Vec<_>>();
 
-    f.sort_by_key(|x| x.1);
+    // Ties on the code length are broken by symbol, so that the same input
+    // always produces the same codes.
+    f.sort_unstable_by_key(|x| (x.1, x.0));
 
     let mut c = vec![0; alph_size * 4];
     let mut assignments = vec![PrefixCode { content: 0, len: 0 }; sigma + 1];
@@ -129,34 +130,31 @@ where
         }
 
         let sigma = *sequence.iter().max().unwrap();
-        //count symbol frequences
-        let freqs = sequence.iter().fold(HashMap::new(), |mut map, &c| {
-            *map.entry(c.as_()).or_insert(0usize) += 1;
-            map
-        });
+        // Count symbol frequencies with a dense table: symbols are already
+        // used as indices in the code table, so this is O(sigma) space anyway.
+        let mut freqs = vec![0usize; sigma.as_() + 1];
+        for &c in sequence.iter() {
+            freqs[c.as_()] += 1;
+        }
 
-        // println!("entropy: {}", Frequencies::entropy(&freqs));
+        // `Coding::from_sorted` wants frequencies in non-decreasing order.
+        // Ties are broken by symbol to make the code lengths deterministic.
+        let mut symbol_freqs = freqs
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, f)| f != 0)
+            .collect::<Vec<_>>();
+        symbol_freqs.sort_unstable_by_key(|&(symbol, f)| (f, symbol));
+        let (symbols, mut weights): (Vec<usize>, Vec<usize>) = symbol_freqs.into_iter().unzip();
 
-        // println!("freqs: {:?}", &freqs);
+        let coding =
+            Coding::from_sorted(BitsPerFragment(2), symbols.into_boxed_slice(), &mut weights);
+        let lengths = coding
+            .codes()
+            .map(|(&symbol, code)| (symbol, code.len))
+            .collect::<Vec<_>>();
 
-        // let tot_occs = sequence.len();
-        // println!("total occurrences: {}", tot_occs);
-
-        let mut lengths =
-            Coding::from_frequencies_cloned(BitsPerFragment(2), &freqs).code_lengths();
-
-        // println!("lengths: {:?}", &lengths);
-
-        // let mut awpl = 0;
-
-        // for (&k, &v) in lengths.iter() {
-        //     // println!("{} {} {}", &k, &v, freqs[&k]);
-        //     awpl += v as usize * 2 * freqs[&k];
-        // }
-
-        // println!("awpl in bits: {}", awpl as f64 / tot_occs as f64);
-
-        let codes = craft_wm_codes(&mut lengths, sigma.as_());
+        let codes = craft_wm_codes(&lengths, sigma.as_());
 
         // println!("{:?}", codes);
 
