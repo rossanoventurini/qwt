@@ -302,36 +302,40 @@ symbol type and block size to reopen it. This does not change Serde serializatio
 
 ## Building a mapped index directly
 
-Use `write_qwtb` or `write_hqwb` when you have a stream of little-endian
-`u32` symbols and want a v1 file without building an owned tree or a complete
-encoded `Vec`. For example:
+Use `write_qwtb_from_file` or `write_hqwb_from_file` for an existing file of
+little-endian `u32` symbols, or `write_qwtb` / `write_hqwb` for a stream.
+These build a v1 file without building an owned tree or a complete encoded
+`Vec`. For example, for a file with 1,000 rows:
 
 ```rust,no_run
-use qwt::{write_qwtb, MappedBuildOptions};
-use std::{fs::File, path::Path};
+use qwt::{write_qwtb_from_file, MappedBuildOptions};
+use std::path::Path;
 
-write_qwtb::<512>(File::open("symbols.u32le")?, "index.qwtb", MappedBuildOptions {
+let stats = write_qwtb_from_file::<512>("symbols.u32le", 1_000, "index.qwtb", MappedBuildOptions {
     scratch_dir: Path::new("/scratch"),
     io_buffer_bytes: 256 * 1024,
-    max_scratch_bytes: 8 * 1024 * 1024 * 1024,
+    max_scratch_bytes: 12_000,
 })?;
+println!("{} scratch bytes at peak, {} index bytes", stats.peak_scratch_bytes, stats.output_bytes);
 # Ok::<(), std::io::Error>(())
 ```
 
 Use `QwtView::<u32, 512>` to reopen this example. Both writers support 256-
-and 512-symbol blocks. They spool the input and stable-partition it on disk,
-keeping at most two generations of symbols at once. The cap counts four
-logical bytes per retained symbol across those generations, including pending
-buffered writes. A cap of eight bytes per input symbol suffices; one-level
-indexes need only four. It excludes the source stream, destination-side
-staging file, and published index, and does not measure allocated disk blocks.
-The destination filesystem must accommodate the index independently.
+and 512-symbol blocks. Stream builders first spool the input. File-backed
+builders validate the expected row count and read the source directly as the
+first generation. Keep that file unchanged throughout the build. The scratch
+cap counts logical bytes, including pending buffered writes: a file-backed
+build counts the original source once throughout, in addition to up to two
+private partition generations. Twelve bytes per row suffice for file input;
+eight suffice for streaming input (the caller's stream is excluded). The cap
+excludes allocated-block overhead and both staged and published output. The
+destination filesystem must accommodate the index independently.
 
 `io_buffer_bytes` limits builder-owned I/O buffer capacity, not total process
-memory. The writer also retains fixed-size records and v1 metadata; HQWB
-additionally uses memory proportional to the largest symbol plus one for
-Huffman tables (maximum symbol 65,534). Caller-owned source buffers and OS
-page cache are not included. The writer drops scratch files on success and
+memory. For HQWB, reserve another 16 MiB for non-I/O workspace on 64-bit
+builds with the audited collection and dependency versions; see `write_hqwb`
+for assumptions. Neither figure accounts for caller buffers or OS page cache.
+The writer drops scratch files on success and
 error, syncs the completed index before installing it without overwriting an
 existing destination, and does not sync the destination's parent directory.
 

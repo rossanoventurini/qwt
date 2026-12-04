@@ -36,7 +36,9 @@ pub struct MappedBuildOptions<'a> {
     pub io_buffer_bytes: usize,
     /// Maximum live logical bytes in scratch files, including pending buffered writes.
     /// Counts the initial spool and both partition generations while they overlap.
-    /// Excludes the input stream and the destination-side temporary/final index.
+    /// Stream builders exclude the caller's input stream; file-backed builders
+    /// include the source file once for the duration of the build. Neither counts
+    /// the destination-side temporary or final index.
     pub max_scratch_bytes: u64,
 }
 
@@ -57,21 +59,84 @@ pub fn write_qwtb<const B: usize>(
     output: impl AsRef<Path>,
     options: MappedBuildOptions<'_>,
 ) -> io::Result<()> {
-    build::<B>(input, output.as_ref(), options, false)
+    build::<B, _>(Source::Stream(input), output.as_ref(), options, false).map(|_| ())
 }
 
 /// Build a Huffman HQWB v1 file from a stream of little-endian `u32` symbols.
 ///
 /// Same I/O, quota and installation behavior as [`write_qwtb`]. In addition to
-/// fixed-size state and I/O buffers, HQWB uses O(max symbol + 1) memory for the
-/// Huffman alphabet and table encoding. The largest supported symbol is 65,534
-/// and codes longer than 32 bits are rejected, both with `InvalidData`.
+/// fixed-size state and I/O buffers, HQWB uses alphabet-bounded workspace.
+/// The largest supported symbol is 65,534; larger symbols and codes longer than
+/// 32 bits are rejected with `InvalidData`.
+///
+/// On 64-bit targets, reserve **16 MiB** beyond `io_buffer_bytes` for the
+/// current builder's non-I/O workspace. This covers the full supported symbol
+/// domain (no caller-side symbol validation needed). It is an allocation-capacity
+/// bound for the builder's data structures, not an RSS or allocator limit. It
+/// excludes caller-owned values, path storage, allocator overhead and OS caches.
+/// The estimate assumes the audited Rust collection layouts/growth (Rust 1.100)
+/// and coding implementation (`minimum_redundancy` 0.3.4, `co_sort` 0.2.0):
+/// under 4 MiB for the frequency tree, 4 MiB for the code-length hash table
+/// including growth, 3 MiB for sorting/coding work arrays, and 5 MiB for the
+/// encode/decode tables, encoded header (including growth) and fixed-size state.
+/// Recheck the bound when changing these implementations.
 pub fn write_hqwb<const B: usize>(
     input: impl Read,
     output: impl AsRef<Path>,
     options: MappedBuildOptions<'_>,
 ) -> io::Result<()> {
-    build::<B>(input, output.as_ref(), options, true)
+    build::<B, _>(Source::Stream(input), output.as_ref(), options, true).map(|_| ())
+}
+
+/// Logical storage measured during a successful file-backed build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedBuildStats {
+    /// Largest total of source and live scratch bytes, including pending writes.
+    pub peak_scratch_bytes: u64,
+    /// Length of the installed index, including headers and alignment padding.
+    pub output_bytes: u64,
+}
+
+/// Build QWTB from an existing little-endian `u32` file without spooling it.
+///
+/// The source must be a regular file containing exactly `expected_rows` symbols
+/// and must remain unchanged throughout the build. The builder opens it read-only
+/// and counts its logical length once, even after it stops reading the file.
+/// A length mismatch is `InvalidData`. Otherwise uses the limits and
+/// installation rules of [`write_qwtb`].
+pub fn write_qwtb_from_file<const B: usize>(
+    source: impl AsRef<Path>,
+    expected_rows: u64,
+    output: impl AsRef<Path>,
+    options: MappedBuildOptions<'_>,
+) -> io::Result<MappedBuildStats> {
+    build::<B, io::Empty>(
+        Source::File(source.as_ref(), expected_rows),
+        output.as_ref(),
+        options,
+        false,
+    )
+}
+
+/// Build HQWB without spooling the source. See [`write_qwtb_from_file`] for
+/// source validation and limits, and [`write_hqwb`] for Huffman workspace bounds.
+pub fn write_hqwb_from_file<const B: usize>(
+    source: impl AsRef<Path>,
+    expected_rows: u64,
+    output: impl AsRef<Path>,
+    options: MappedBuildOptions<'_>,
+) -> io::Result<MappedBuildStats> {
+    build::<B, io::Empty>(
+        Source::File(source.as_ref(), expected_rows),
+        output.as_ref(),
+        options,
+        true,
+    )
+}
+
+enum Source<'a, R> {
+    Stream(R),
+    File(&'a Path, u64),
 }
 
 fn format_error(error: QwtbError) -> io::Error {
@@ -82,7 +147,7 @@ fn format_error(error: QwtbError) -> io::Error {
     io::Error::new(kind, error)
 }
 
-fn read_symbol(input: &mut impl Read) -> io::Result<Option<u32>> {
+fn read_symbol(input: &mut (impl Read + ?Sized)) -> io::Result<Option<u32>> {
     let mut bytes = [0; 4];
     loop {
         match input.read(&mut bytes[..1]) {
@@ -97,14 +162,26 @@ fn read_symbol(input: &mut impl Read) -> io::Result<Option<u32>> {
 }
 
 fn push_symbol(file: &mut impl Write, symbol: u32, live: &mut u64, cap: u64) -> io::Result<()> {
-    if cap.saturating_sub(*live) < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::StorageFull,
-            "QWTB/HQWB scratch byte limit exceeded",
-        ));
+    let end = live.checked_add(4).ok_or_else(scratch_full)?;
+    if end > cap {
+        return Err(scratch_full());
     }
-    *live += 4;
+    *live = end;
     file.write_all(&symbol.to_le_bytes())
+}
+
+fn scratch_full() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::StorageFull,
+        "QWTB/HQWB scratch byte limit exceeded",
+    )
+}
+
+fn row_mismatch() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "source length does not match expected row count",
+    )
 }
 
 fn finish(writer: BufWriter<File>) -> io::Result<File> {
@@ -145,12 +222,12 @@ impl<'a> ScratchSymbols<'a> {
     }
 }
 
-fn build<const B: usize>(
-    input: impl Read,
+fn build<const B: usize, R: Read>(
+    source: Source<'_, R>,
     output: &Path,
     options: MappedBuildOptions<'_>,
     huffman: bool,
-) -> io::Result<()> {
+) -> io::Result<MappedBuildStats> {
     if !matches!(B, 256 | 512) {
         return Err(format_error(QwtbError::Unsupported));
     }
@@ -159,23 +236,67 @@ fn build<const B: usize>(
     let mut sigma = 0;
     let mut n = 0;
     let mut freqs = BTreeMap::new();
-    let mut files = {
-        let mut input = BufReader::with_capacity(capacity, input);
-        let mut spool = BufWriter::with_capacity(capacity, tempfile_in(options.scratch_dir)?);
-        let mut live = 0;
-        while let Some(symbol) = read_symbol(&mut input)? {
+    let mut scan = |input: &mut dyn Read,
+                    visit: &mut dyn FnMut(usize, u32) -> io::Result<()>|
+     -> io::Result<()> {
+        while let Some(symbol) = read_symbol(input)? {
             n += 1;
             sigma = sigma.max(symbol);
             if n >= MAX_LEVEL_LEN || (huffman && symbol >= u16::MAX.into()) {
                 return Err(format_error(QwtbError::Invalid));
             }
+            visit(n, symbol)?;
             if huffman {
                 *freqs.entry(symbol as usize).or_insert(0) += 1;
             }
-            push_symbol(&mut spool, symbol, &mut live, options.max_scratch_bytes)?;
         }
-        vec![finish(spool)?]
+        Ok(())
     };
+    let (first_file, source_bytes, mut peak) = match source {
+        Source::Stream(input) => {
+            let mut input = BufReader::with_capacity(capacity, input);
+            let mut spool = BufWriter::with_capacity(capacity, tempfile_in(options.scratch_dir)?);
+            let mut live = 0;
+            scan(&mut input, &mut |_, symbol| {
+                push_symbol(&mut spool, symbol, &mut live, options.max_scratch_bytes)
+            })?;
+            (finish(spool)?, 0, live)
+        }
+        Source::File(path, expected_rows) => {
+            if expected_rows >= MAX_LEVEL_LEN as u64 {
+                return Err(format_error(QwtbError::Invalid));
+            }
+            let bytes = expected_rows * 4;
+            // Reject special files before opening (e.g. a FIFO may block on open).
+            if !path.metadata()?.is_file() {
+                return Err(row_mismatch());
+            }
+            let mut file = File::open(path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() != bytes {
+                return Err(row_mismatch());
+            }
+            if bytes > options.max_scratch_bytes {
+                return Err(scratch_full());
+            }
+            scan(
+                &mut BufReader::with_capacity(capacity, &mut file),
+                &mut |rows, _| {
+                    if rows as u64 > expected_rows {
+                        Err(row_mismatch())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
+            if n as u64 != expected_rows {
+                return Err(row_mismatch());
+            }
+            (file, bytes, bytes)
+        }
+    };
+    let mut files = vec![first_file];
+    let mut current_rows = n;
 
     let (levels, header, stride, codes) = if huffman {
         let (codes, decode) = huffman_tables(sigma as usize, &freqs)
@@ -210,22 +331,32 @@ fn build<const B: usize>(
     let mut temporary = NamedTempFile::new_in(staging.path())?;
     let mut end = header.len();
     for depth in 0..levels {
-        let classify = |symbol: u32| {
+        let classify = |symbol: u32| -> io::Result<(usize, bool)> {
             if huffman {
-                let code = &codes[symbol as usize];
-                let remaining = code.len - 2 * (depth as u32 + 1);
-                (((code.content >> remaining) & 3) as usize, remaining != 0)
-            } else {
-                (
+                let bits = 2 * (depth as u32 + 1);
+                let code = codes
+                    .get(symbol as usize)
+                    .filter(|code| code.len >= bits)
+                    .ok_or_else(|| format_error(QwtbError::Invalid))?;
+                let remaining = code.len - bits;
+                Ok((((code.content >> remaining) & 3) as usize, remaining != 0))
+            } else if symbol <= sigma {
+                Ok((
                     ((symbol >> (2 * (levels - depth - 1))) & 3) as usize,
                     depth + 1 < levels,
-                )
+                ))
+            } else {
+                Err(format_error(QwtbError::Invalid))
             }
         };
         let mut counts = [0usize; 4];
         let mut reader = ScratchSymbols::new(&mut files, capacity);
-        while let Some(symbol) = reader.next_symbol()? {
-            counts[classify(symbol).0] += 1;
+        for _ in 0..current_rows {
+            let symbol = reader.next_symbol()?.ok_or_else(row_mismatch)?;
+            counts[classify(symbol)?.0] += 1;
+        }
+        if reader.next_symbol()?.is_some() {
+            return Err(row_mismatch());
         }
         let mut offsets = [0; 5];
         for (i, count) in counts.into_iter().enumerate() {
@@ -271,7 +402,13 @@ fn build<const B: usize>(
                 ));
             }
         }
-        let mut live = len as u64 * 4;
+        // The first generation is the source itself for a file-backed build.
+        let current_bytes = if depth == 0 {
+            len as u64 * 4
+        } else {
+            source_bytes + len as u64 * 4
+        };
+        let mut live = current_bytes;
         let mut line = DataLine::default();
         let mut reader = ScratchSymbols::new(&mut files, capacity);
         let (data, rank) = payload.split_at_mut(1);
@@ -279,7 +416,8 @@ fn build<const B: usize>(
             len,
             |i| {
                 let symbol = reader.next_symbol()?.ok_or(io::ErrorKind::UnexpectedEof)?;
-                let (digit, keep) = classify(symbol);
+                let (digit, keep) = classify(symbol)?;
+                counts[digit] = counts[digit].checked_sub(1).ok_or_else(row_mismatch)?;
                 if keep {
                     push_symbol(
                         &mut next[digit],
@@ -307,15 +445,24 @@ fn build<const B: usize>(
                 RankPayload::Sample(digit, id) => rank[digit + 1].write_all(&id.to_le_bytes()),
             },
         )?;
+        if reader.next_symbol()?.is_some() {
+            return Err(row_mismatch());
+        }
+        peak = peak.max(live);
+        current_rows = ((live - current_bytes) / 4) as usize;
         for writer in &mut payload {
             writer.flush()?;
         }
         files = next.into_iter().map(finish).collect::<io::Result<_>>()?;
     }
     temporary.write_all(&header)?;
+    let output_bytes = temporary.as_file().metadata()?.len();
     temporary.as_file().sync_all()?;
     temporary.persist_noclobber(output).map_err(|e| e.error)?;
-    Ok(())
+    Ok(MappedBuildStats {
+        peak_scratch_bytes: peak,
+        output_bytes,
+    })
 }
 
 #[cfg(all(test, target_endian = "little"))]
