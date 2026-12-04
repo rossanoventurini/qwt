@@ -422,7 +422,7 @@ impl SuperblockPlain {
     /// # Panics
     /// Panics if `symbol` is not in `0..4`.
     #[inline(always)]
-    pub fn block_predecessor(&self, symbol: u8, target: usize) -> (usize, usize) {
+    fn block_predecessor(&self, symbol: u8, target: usize) -> (usize, usize) {
         let mut cnt = self.counters[symbol as usize];
         let mut prev_cnt = 0;
 
