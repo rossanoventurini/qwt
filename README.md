@@ -267,6 +267,32 @@ assert_eq!(wt.iter().collect::<Vec<_>>(), hqwt.iter().collect::<Vec<_>>());
 We can index any sequence over any [num::traits::Unsigned](https://docs.rs/num/latest/num/traits/trait.Unsigned.html) integers. 
 As the space usage depends on the largest value in the sequence, it could be worth remapping the values to remove "holes".
 
+## Borrowing a stored index
+
+Use `QwtView::<u32>::from_bytes(bytes)` for a plain QWTB v1 index or
+`HqwtView::<u32>::from_bytes(bytes)` for a Huffman HQWB v1 index. Both use
+256-symbol blocks by default; specify `512` as the second type argument for a
+512-symbol index. The symbol type must match the file. The views support the
+same access, rank, and select traits as the owned trees.
+
+These readers require little-endian hosts and aligned bytes, as provided by a
+whole-file memory map. Keep the mapping immutable and untruncated for the life
+of the view. Opening validates all level payloads, so it can page in the whole
+file even though it does not copy the levels. The Huffman reader also decodes
+its code tables into owned memory. These readers do not write files or change
+how owned trees are serialized with Serde.
+
+For packed queries, `view.level(i)` borrows a validated level by zero-based
+index (root first). Use `level.len()` for its logical length: Huffman levels
+can shrink, and the last packed data line can contain arbitrary padding.
+Line rank counts an exclusive prefix; line select uses zero-based occurrence
+indices. Use the level's `RankQuad` and `SelectQuad` methods if you want queries
+bounded by its logical length. For a four-digit prefix within a superblock,
+combine its block-start `block_counter` values with `DataLine::rank_all` on
+at most two lines. Callers with their own select dispatch can obtain a digit's
+two 128-bit match masks with `DataLine::select_masks`. The packed slices borrow
+the original bytes.
+
 ## <a name="bib">Bibliography</a>
 1. Roberto Grossi, Ankur Gupta, and Jeffrey Scott Vitter. *High-order entropy-compressed text indexes.* In SODA, pages 841–850. ACM/SIAM, 2003.
 2. Francisco Claude, Gonzalo Navarro, and Alberto Ordóñez Pereira. *The wavelet matrix: An efficient wavelet tree for large alphabets.* Information Systems, 47:15–32, 2015.

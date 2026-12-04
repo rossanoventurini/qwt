@@ -14,19 +14,65 @@ use num_traits::AsPrimitive;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-// A quad vector is made of `DataLine`s. Each line consists of
-// four u128, so each `DataLine` is 512 bits and fits in a cache line.
-// This way, it is easier to force the alignment to 64 bytes.
-//
-// We support `access`, `rank`, and `select queries for each line.
+/// A packed line of 256 quaternary digits.
+///
+/// Queries on a line address its physical slots, including any trailing padding.
+/// Padding in a borrowed level is not validated and need not be zero.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Serialize, MemSize, MemDbg, Deserialize, Debug)]
 #[mem_size(flat)]
 #[repr(C, align(64))]
-struct DataLine {
+pub struct DataLine {
     words: [u128; 4],
 }
 
 impl DataLine {
+    /// Counts all four digits in the exclusive prefix `0..end`, in digit order.
+    /// Returns `None` if `end > 256`. The prefix may include physical padding.
+    #[inline]
+    pub fn rank_all(&self, end: usize) -> Option<[usize; 4]> {
+        if end > 256 {
+            return None;
+        }
+        let (mut high, mut low, mut both) = (0, 0, 0);
+        for (word, len) in [end.min(128), end.saturating_sub(128)].into_iter().enumerate() {
+            if len == 0 {
+                break;
+            }
+            let mask = u128::MAX >> (128 - len);
+            let h = self.words[word] & mask;
+            let l = self.words[word + 2] & mask;
+            high += h.count_ones() as usize;
+            low += l.count_ones() as usize;
+            both += (h & l).count_ones() as usize;
+        }
+        Some([end - high - (low - both), low - both, high - both, both])
+    }
+
+    /// Returns the slot of the zero-based `occurrence` of `digit` in this line.
+    /// Searches all 256 slots, including padding. Returns `None` for an invalid
+    /// digit or a missing occurrence.
+    #[inline]
+    pub fn select(&self, digit: u8, mut occurrence: usize) -> Option<usize> {
+        let (first, second) = self.select_masks(digit)?;
+        for (half, bits) in [first, second].into_iter().enumerate() {
+            let count = bits.count_ones() as usize;
+            if occurrence < count {
+                let offset = crate::utils::select_in_word_u128(bits, occurrence as u64) as usize;
+                return Some(128 * half + offset);
+            }
+            occurrence -= count;
+        }
+        None
+    }
+
+    /// Returns the matching slots for `digit`, or `None` if `digit >= 4`.
+    /// Bit `b` of the first mask represents slot `b`; bit `b` of the second
+    /// represents slot `128 + b`. Both masks include physical padding.
+    #[inline]
+    pub fn select_masks(&self, digit: u8) -> Option<(u128, u128)> {
+        (digit < 4).then(|| self.normalize(digit))
+    }
+
     const MASK: u128 = 3;
 
     const REPEATEDSYMB: [u128; 2] = [
@@ -67,7 +113,9 @@ impl DataLine {
 impl AccessQuad for DataLine {
     #[inline(always)]
     fn get(&self, i: usize) -> Option<u8> {
-        assert!(i < 256);
+        if i >= 256 {
+            return None;
+        }
         // SAFETY: bounds already checked
         Some(unsafe { self.get_unchecked(i) })
     }
@@ -128,12 +176,19 @@ impl RankQuad for DataLine {
     }
 }
 
-// The trait SelectQuad is not implemented because RSSupport needs to it by hand :-)
-
-#[derive(Clone, Default, Eq, PartialEq, Serialize, MemSize, MemDbg, Debug)]
-pub struct QVector {
-    data: Box<[DataLine]>,
+#[derive(Clone, Eq, PartialEq, Serialize, MemSize, MemDbg, Debug)]
+pub struct QVector<D = Box<[DataLine]>> {
+    data: D,
     position: usize,
+}
+
+impl Default for QVector {
+    fn default() -> Self {
+        Self {
+            data: Box::default(),
+            position: 0,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for QVector {
@@ -156,7 +211,7 @@ impl<'de> Deserialize<'de> for QVector {
     }
 }
 
-impl QVector {
+impl<D: AsRef<[DataLine]>> QVector<D> {
     /// Check if the vector is empty.
     ///
     /// # Examples
@@ -182,7 +237,9 @@ impl QVector {
     pub fn len(&self) -> usize {
         self.position >> 1
     }
+}
 
+impl QVector {
     /// Return an iterator over the values in the quad vector.
     ///
     /// # Examples
@@ -201,7 +258,7 @@ impl QVector {
     }
 }
 
-impl AccessQuad for QVector {
+impl<D: AsRef<[DataLine]>> AccessQuad for QVector<D> {
     /// Access the `i`th value in the quaternary vector.
     ///
     /// # Safety
@@ -222,7 +279,7 @@ impl AccessQuad for QVector {
 
         let line = i >> 8;
         let pos_in_last_line = i & 255;
-        let line = self.data.get_unchecked(line);
+        let line = self.data.as_ref().get_unchecked(line);
 
         line.get_unchecked(pos_in_last_line)
     }
