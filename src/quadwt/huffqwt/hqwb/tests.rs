@@ -112,6 +112,31 @@ fn writer_fixtures_match_owned_queries_and_alias_payloads() {
 }
 
 #[test]
+fn detached_select_skips_after_reopening_view() {
+    fn check<const B: usize>(bytes: &[u8]) {
+        let source = fixture_input();
+        let mut positions = source
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &symbol)| (symbol == 3).then_some(i));
+        let mut detached = {
+            let view = HqwtView::<u8, B>::from_bytes(bytes).unwrap();
+            let mut detached = view.select_state::<16>(3).unwrap();
+            assert_eq!(detached.next_in(&view), positions.next());
+            detached
+        };
+        let reopened = HqwtView::<u8, B>::from_bytes(bytes).unwrap();
+        assert!(detached.skip_to(513));
+        let expected = positions.nth(512).unwrap();
+        assert_eq!(detached.next_in(&reopened), Some(expected));
+        assert_eq!(detached.next_in(&reopened), positions.next());
+    }
+
+    check::<256>(&BYTES_256.0);
+    check::<512>(&BYTES_512.0);
+}
+
+#[test]
 fn wide_symbol_does_not_alias_symbol_zero() {
     let mut bytes = Aligned(BYTES_256.0);
     // The symbol width lives in the header; decode entries use fixed-width indices.
