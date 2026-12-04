@@ -344,6 +344,7 @@ pub struct SuperblockPlain {
 }
 
 impl SuperblockPlain {
+    #[cfg(not(target_endian = "little"))]
     pub(crate) fn words(&self) -> &[u128; 4] {
         &self.counters
     }

@@ -133,6 +133,7 @@ where
         }
         let levels = self.qvs.get(..self.n_levels).ok_or(QwtbError::Invalid)?;
         let mut bytes = encode_header::<T, B>(b"QWTB", self.n, LEVEL * levels.len())?;
+        reserve_payload(&mut bytes, HEADER + LEVEL * levels.len(), levels)?;
         write_word(&mut bytes, 16, sigma);
         write_short(&mut bytes, 24, levels.len())?;
         for (i, level) in levels.iter().enumerate() {
@@ -159,6 +160,29 @@ pub(super) fn encode_header<T, const B: usize>(
     Ok(bytes)
 }
 
+pub(super) fn reserve_payload<const B: usize>(
+    bytes: &mut Vec<u8>,
+    start: usize,
+    levels: &[OwnedRSQVector<B>],
+) -> Result<(), QwtbError> {
+    let end = levels
+        .iter()
+        .try_fold(start, |end, level| {
+            let (superblocks, samples) = level.rank_select_data();
+            let end = end
+                .checked_next_multiple_of(align_of::<DataLine>())?
+                .checked_add(std::mem::size_of_val(level.packed_data()))?
+                .checked_add(std::mem::size_of_val(superblocks))?;
+            samples.into_iter().try_fold(end, |end, slice| {
+                end.checked_add(std::mem::size_of_val(slice))
+            })
+        })
+        .ok_or(QwtbError::Invalid)?;
+    bytes
+        .try_reserve_exact(end - bytes.len())
+        .map_err(|_| QwtbError::Invalid)
+}
+
 pub(super) fn write_level<const B: usize>(
     bytes: &mut Vec<u8>,
     dir: usize,
@@ -179,12 +203,30 @@ pub(super) fn write_level<const B: usize>(
     let offset = bytes.len();
     write_word(bytes, dir, offset);
     bytes[dir + 8..dir + 12].copy_from_slice(&count_bytes(data.len())?);
+    #[cfg(target_endian = "little")]
+    {
+        const {
+            assert!(size_of::<DataLine>() == size_of::<[u128; 4]>());
+        }
+        // Safety: DataLine contains only four initialized u128 words and no padding.
+        bytes.extend_from_slice(unsafe { packed_bytes(data) });
+    }
+    #[cfg(not(target_endian = "little"))]
     for word in data.iter().flat_map(DataLine::words) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     let offset = bytes.len();
     write_word(bytes, dir + 24, offset);
     bytes[dir + 32..dir + 36].copy_from_slice(&count_bytes(superblocks.len())?);
+    #[cfg(target_endian = "little")]
+    {
+        const {
+            assert!(size_of::<SuperblockPlain>() == size_of::<[u128; 4]>());
+        }
+        // Safety: SuperblockPlain contains only four initialized u128 words and no padding.
+        bytes.extend_from_slice(unsafe { packed_bytes(superblocks) });
+    }
+    #[cfg(not(target_endian = "little"))]
     for word in superblocks.iter().flat_map(SuperblockPlain::words) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
@@ -193,11 +235,21 @@ pub(super) fn write_level<const B: usize>(
         write_word(bytes, dir + 40 + 8 * i, offset);
         let count_at = dir + 72 + 4 * i;
         bytes[count_at..count_at + 4].copy_from_slice(&count_bytes(sample.len())?);
+        #[cfg(target_endian = "little")]
+        // Safety: u32 has no padding.
+        bytes.extend_from_slice(unsafe { packed_bytes(sample) });
+        #[cfg(not(target_endian = "little"))]
         for id in sample {
             bytes.extend_from_slice(&id.to_le_bytes());
         }
     }
     Ok(())
+}
+
+#[cfg(target_endian = "little")]
+// Safety: T must have no padding or uninitialized bytes.
+unsafe fn packed_bytes<T>(values: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
 pub(super) fn write_word(bytes: &mut [u8], at: usize, value: usize) {

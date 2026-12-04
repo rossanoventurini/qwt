@@ -28,6 +28,7 @@ pub struct DataLine {
 }
 
 impl DataLine {
+    #[cfg(not(target_endian = "little"))]
     pub(crate) fn words(&self) -> &[u128; 4] {
         &self.words
     }
