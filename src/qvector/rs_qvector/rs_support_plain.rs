@@ -6,7 +6,9 @@ use crate::qvector::rs_qvector::RSSupport;
 use crate::utils::prefetch_read_NTA;
 use crate::AccessQuad;
 use crate::QVector; // Traits
-use mem_dbg::{MemDbg, MemSize};
+
+use mem_dbg::MemDbg;
+use mem_dbg::MemSize;
 use serde::{Deserialize, Serialize};
 
 /// The generic const `B_SIZE` specifies the number of symbols in each block.
@@ -117,7 +119,7 @@ impl<const B_SIZE: usize> RSSupport for RSSupportPlain<B_SIZE> {
                 .map(|sample| sample.into_boxed_slice())
                 .collect::<Vec<_>>()
                 .try_into()
-                .unwrap(), /* all this just to convert Vecs into boxed slices (and because we cannot collect into an array directly) */
+                .unwrap(), // all this just to convert Vecs into boxed slices (and because we cannot collect into an array directly)
         }
     }
 
@@ -295,7 +297,7 @@ impl SuperblockPlain {
     fn set_block_counters(&mut self, block_id: usize, counters: &[usize; 4]) {
         assert!(block_id < 8);
         for &counter in counters.iter() {
-            // assert!(counters[i] < SUPERBLOCK_SIZE);
+            //assert!(counters[i] < SUPERBLOCK_SIZE);
             assert!(counter < (1 << 12));
         }
         if block_id == 0 {

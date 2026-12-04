@@ -1,6 +1,8 @@
 use super::*;
 use crate::perf_and_test_utils::gen_sequence;
-use crate::{OccsRangeUnsigned, RSQVector512, RankUnsigned, QWT256};
+use crate::RSQVector512;
+use crate::QWT256;
+use crate::{OccsRangeUnsigned, RankUnsigned};
 use rand::RngExt;
 
 #[test]

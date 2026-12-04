@@ -7,6 +7,7 @@
 //! This way, we load just one cache line everytime we access a `DataLine`.
 
 use crate::{AccessQuad, RankQuad}; // Traits
+
 use mem_dbg::{MemDbg, MemSize};
 use num_traits::int::PrimInt;
 use num_traits::AsPrimitive;
@@ -245,10 +246,10 @@ impl QVector {
     /// ```
     /// use qwt::QVector;
     ///
-    /// let qv: QVector = [0, 1, 2, 3].into_iter().cycle().take(100).collect();
+    /// let qv: QVector = [0, 1, 2, 3].into_iter().cycle().take(100).collect();;
     ///
     /// for (i, v) in qv.iter().enumerate() {
-    ///     assert_eq!((i % 4) as u8, v);
+    ///    assert_eq!((i%4) as u8, v);
     /// }
     /// ```
     pub fn iter(&self) -> QVectorIterator<&QVector> {
@@ -276,7 +277,7 @@ impl AccessQuad for QVector {
     ///
     /// # Examples
     /// ```
-    /// use qwt::{AccessQuad, QVector};
+    /// use qwt::{QVector, AccessQuad};
     ///
     /// let qv: QVector = [0, 1, 2, 3].into_iter().cycle().take(10).collect();
     /// unsafe {
@@ -299,7 +300,8 @@ impl AccessQuad for QVector {
     ///
     /// # Examples
     /// ```
-    /// use qwt::{AccessQuad, QVector};
+    /// use qwt::QVector;
+    /// use qwt::AccessQuad;
     ///
     /// let qv: QVector = [0, 1, 2, 3].into_iter().cycle().take(10).collect();
     ///
@@ -456,7 +458,7 @@ where
         I: IntoIterator<Item = T>,
     {
         for value in iter {
-            // debug_assert!((0..4).contains(&value));
+            //debug_assert!((0..4).contains(&value));
             self.push(value.as_());
         }
     }

@@ -42,11 +42,13 @@ use crate::{
     MAX_QUAD_LEVELS,
 };
 use crate::{QVector, QVectorBuilder}; // Traits
+
 use mem_dbg::{MemDbg, MemSize};
-// Traits bound
-use num_traits::{AsPrimitive, PrimInt, Unsigned};
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
+
+// Traits bound
+use num_traits::{AsPrimitive, PrimInt, Unsigned};
 use std::ops::{Bound, Range, RangeBounds, Shl, Shr};
 
 pub mod huffqwt;
@@ -543,10 +545,7 @@ where
     ///
     /// assert_eq!(qwt.iter().collect::<Vec<_>>(), data);
     ///
-    /// assert_eq!(
-    ///     qwt.iter().rev().collect::<Vec<_>>(),
-    ///     data.into_iter().rev().collect::<Vec<_>>()
-    /// );
+    /// assert_eq!(qwt.iter().rev().collect::<Vec<_>>(), data.into_iter().rev().collect::<Vec<_>>());
     /// ```
     pub fn iter(
         &self,
@@ -656,7 +655,7 @@ where
     /// # Examples
     ///
     /// ```
-    /// use qwt::{RankUnsigned, QWT256};
+    /// use qwt::{QWT256, RankUnsigned};
     ///
     /// let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     ///
@@ -665,8 +664,8 @@ where
     /// assert_eq!(qwt.rank_prefetch(1, 2), Some(1));
     /// assert_eq!(qwt.rank_prefetch(3, 8), Some(1));
     /// assert_eq!(qwt.rank_prefetch(1, 0), Some(0));
-    /// assert_eq!(qwt.rank_prefetch(1, 9), None); // Too large position
-    /// assert_eq!(qwt.rank_prefetch(6, 1), None); // Too large symbol
+    /// assert_eq!(qwt.rank_prefetch(1, 9), None);  // Too large position
+    /// assert_eq!(qwt.rank_prefetch(6, 1), None);  // Too large symbol
     /// ```
     #[inline(always)]
     #[must_use]
@@ -692,7 +691,7 @@ where
     ///
     /// # Examples
     /// ```
-    /// use qwt::{RankUnsigned, QWT256};
+    /// use qwt::{QWT256, RankUnsigned};
     ///
     /// let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     ///
@@ -1096,7 +1095,7 @@ where
     /// # Examples
     ///
     /// ```
-    /// use qwt::{RankUnsigned, QWT256};
+    /// use qwt::{QWT256, RankUnsigned};
     ///
     /// let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     ///
@@ -1105,8 +1104,8 @@ where
     /// assert_eq!(qwt.rank(1, 2), Some(1));
     /// assert_eq!(qwt.rank(3, 8), Some(1));
     /// assert_eq!(qwt.rank(1, 0), Some(0));
-    /// assert_eq!(qwt.rank(1, 9), None); // Too large position
-    /// assert_eq!(qwt.rank(6, 1), None); // Too large symbol
+    /// assert_eq!(qwt.rank(1, 9), None);  // Too large position
+    /// assert_eq!(qwt.rank(6, 1), None);  // Too large symbol
     /// ```
 
     #[inline(always)]
@@ -1132,7 +1131,7 @@ where
     /// # Examples
     ///
     /// ```
-    /// use qwt::{RankUnsigned, QWT256};
+    /// use qwt::{QWT256, RankUnsigned};
     ///
     /// let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     ///
@@ -1185,7 +1184,7 @@ where
     /// # Examples
     ///
     /// ```
-    /// use qwt::{AccessUnsigned, QWT256};
+    /// use qwt::{QWT256, AccessUnsigned};
     ///
     /// let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     ///
@@ -1215,7 +1214,7 @@ where
     ///
     /// # Examples
     /// ```
-    /// use qwt::{AccessUnsigned, QWT256};
+    /// use qwt::{QWT256, AccessUnsigned};
     ///
     /// let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     ///
@@ -1263,7 +1262,7 @@ where
     ///
     /// # Examples
     /// ```
-    /// use qwt::{SelectUnsigned, QWT256};
+    /// use qwt::{QWT256, SelectUnsigned};
     ///
     /// let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     ///
@@ -1275,7 +1274,7 @@ where
     /// assert_eq!(qwt.select(1, 0), Some(0));
     /// assert_eq!(qwt.select(5, 0), Some(6));
     /// assert_eq!(qwt.select(6, 1), None);
-    /// ```
+    /// ```    
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {

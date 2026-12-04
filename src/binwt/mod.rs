@@ -1,16 +1,20 @@
-use crate::quadwt::huffqwt::PrefixCode;
-use crate::utils::{msb, stable_partition_of_2, stable_partition_of_2_with_codes};
-use crate::{
-    AccessUnsigned, BinWTSupport, BitVector, BitVectorMut, OccsRangeUnsigned, RankUnsigned,
-    SelectUnsigned, WTIndexable, WTIterator,
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    ops::{Bound, Range, RangeBounds},
 };
+
 use mem_dbg::{MemDbg, MemSize};
 use minimum_redundancy::{BitsPerFragment, Coding};
 use num_traits::AsPrimitive;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::marker::PhantomData;
-use std::ops::{Bound, Range, RangeBounds};
+
+use crate::{
+    quadwt::huffqwt::PrefixCode,
+    utils::{msb, stable_partition_of_2, stable_partition_of_2_with_codes},
+    AccessUnsigned, BinWTSupport, BitVector, BitVectorMut, OccsRangeUnsigned, RankUnsigned,
+    SelectUnsigned, WTIndexable, WTIterator,
+};
 
 pub trait BinRSforWT: From<BitVector> + BinWTSupport + MemSize + MemDbg + Default {}
 impl<T> BinRSforWT for T where T: From<BitVector> + BinWTSupport + MemSize + MemDbg + Default {}
@@ -27,7 +31,7 @@ pub struct WaveletTree<T, BRS, const COMPRESSED: bool = false> {
     phantom_data: PhantomData<T>,
 }
 
-struct LenInfo(usize, u32); // symbol, len
+struct LenInfo(usize, u32); //symbol, len
 
 #[allow(clippy::identity_op)]
 fn craft_wm_codes(freq: &mut HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCode> {
@@ -43,7 +47,7 @@ fn craft_wm_codes(freq: &mut HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCod
 
     let mut c = vec![0; alph_size];
     let mut assignments = vec![PrefixCode { content: 0, len: 0 }; sigma + 1];
-    let mut m = 1; // how many codes we have so far
+    let mut m = 1; //how many codes we have so far
     let mut l = 0;
 
     for j in 0..alph_size {
@@ -58,8 +62,8 @@ fn craft_wm_codes(freq: &mut HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCod
             l += 1;
         }
 
-        // the codes are stored in lexicographic order of their reverse codes,
-        // now we get the actual one we need by reversing it
+        //the codes are stored in lexicographic order of their reverse codes,
+        //now we get the actual one we need by reversing it
         let mut reversed_code = 0;
         for t in 0..l {
             reversed_code |= ((c[j] >> t) & 1) << (l - t - 1);
@@ -124,9 +128,9 @@ where
         let sigma = *sequence.iter().max().unwrap();
 
         if COMPRESSED {
-            // we craft the codes
+            //we craft the codes
 
-            // count symbol frequences
+            //count symbol frequences
             let freqs = sequence.iter().fold(HashMap::new(), |mut map, &c| {
                 *map.entry(c.as_()).or_insert(0u32) += 1;
                 map
@@ -151,7 +155,7 @@ where
                 }
             }
 
-            // sort codes to make it easier to search
+            //sort codes to make it easier to search
             for v in decoder.iter_mut() {
                 v.sort_by_key(|(x, _)| *x)
             }
@@ -165,7 +169,7 @@ where
             sig = Some(sigma);
         }
 
-        // populate bvs
+        //populate bvs
         let mut bvs = Vec::with_capacity(n_levels);
         let mut lens = Vec::with_capacity(n_levels);
 
@@ -262,7 +266,7 @@ where
     /// # Examples
     ///
     /// ```
-    /// use qwt::{HWT, WT};
+    /// use qwt::{WT, HWT};
     ///
     /// let data = vec![1u8, 0, 1, 0, 255, 4, 5, 3];
     ///
@@ -290,10 +294,7 @@ where
     ///
     /// assert_eq!(wt.iter().collect::<Vec<_>>(), data);
     ///
-    /// assert_eq!(
-    ///     wt.iter().rev().collect::<Vec<_>>(),
-    ///     data.into_iter().rev().collect::<Vec<_>>()
-    /// );
+    /// assert_eq!(wt.iter().rev().collect::<Vec<_>>(), data.into_iter().rev().collect::<Vec<_>>());
     /// ```
     pub fn iter(
         &self,
