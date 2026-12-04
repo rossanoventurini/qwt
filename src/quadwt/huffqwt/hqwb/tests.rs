@@ -112,6 +112,38 @@ fn encodes_both_block_sizes_and_omits_prefetch_tables() {
     check_encoded(crate::HQWT512Pfs::from(data));
 }
 
+fn fixed_encoder_tree<const B: usize>() -> HuffQWaveletTree<u8, OwnedRSQVector<B>> {
+    // Pin the code assignments: the builder can order equal-length codes differently.
+    HuffQWaveletTree {
+        n: 771,
+        n_levels: 2,
+        codes_encode: [(0, 2), (0, 0), (4, 4), (5, 4)]
+            .map(|(content, len)| PrefixCode { content, len })
+            .to_vec(),
+        codes_decode: vec![vec![], vec![], vec![(0, 0)], vec![], vec![(4, 2), (5, 3)]],
+        qvs: vec![
+            [0u8, 1, 1].into_iter().cycle().take(771).collect(),
+            [0u8, 1].into_iter().cycle().take(514).collect(),
+        ],
+        lens: vec![771, 514],
+        phantom_data: PhantomData,
+        prefetch_support: None,
+    }
+}
+
+#[test]
+fn encodes_exact_v1_bytes_for_both_block_sizes() {
+    // Both images were emitted by the pre-optimization encoder at 6430445.
+    assert_eq!(
+        fixed_encoder_tree::<256>().to_hqwb_bytes().unwrap(),
+        include_bytes!("encoder-256-v1.hqwb").as_slice(),
+    );
+    assert_eq!(
+        fixed_encoder_tree::<512>().to_hqwb_bytes().unwrap(),
+        include_bytes!("encoder-512-v1.hqwb").as_slice(),
+    );
+}
+
 #[test]
 fn encodes_empty_and_single_symbol_trees() {
     let empty = HQWT256::<u8>::from(vec![]).to_hqwb_bytes().unwrap();
@@ -131,6 +163,22 @@ fn encodes_empty_and_single_symbol_trees() {
 fn rejects_an_encode_table_that_exceeds_v1_width() {
     let tree = HQWT256::from(vec![0u16, u16::MAX]);
     assert_eq!(tree.to_hqwb_bytes(), Err(QwtbError::Invalid));
+}
+
+#[test]
+fn wide_symbol_does_not_alias_symbol_zero() {
+    let mut bytes = Aligned(BYTES_256.0);
+    // The symbol width lives in the header; decode entries use fixed-width indices.
+    bytes.0[7] = 16;
+    let view = HqwtView::<u128>::from_bytes(&bytes.0).unwrap();
+    assert_eq!(view.rank(0, 1), Some(1));
+    assert_eq!(view.rank_prefetch(0, 1), Some(1));
+    assert_eq!(view.select(0, 0), Some(0));
+
+    let absent = 1u128 << usize::BITS;
+    assert_eq!(view.rank(absent, 1), None);
+    assert_eq!(view.rank_prefetch(absent, 1), None);
+    assert_eq!(view.select(absent, 0), None);
 }
 
 #[test]

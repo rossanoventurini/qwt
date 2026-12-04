@@ -323,7 +323,9 @@ println!("{} scratch bytes at peak, {} index bytes", stats.peak_scratch_bytes, s
 Use `QwtView::<u32, 512>` to reopen this example. Both writers support 256-
 and 512-symbol blocks. Stream builders first spool the input. File-backed
 builders validate the expected row count and read the source directly as the
-first generation. Keep that file unchanged throughout the build. The scratch
+first generation. Keep that file unchanged throughout the build. HQWB writers use the same
+deterministic Huffman ordering as the owned encoder; readers also accept older
+v1 files written with a different tie order. The scratch
 cap counts logical bytes, including pending buffered writes: a file-backed
 build counts the original source once throughout, in addition to up to two
 private partition generations. Twelve bytes per row suffice for file input;

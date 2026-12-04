@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt::Debug,
     marker::PhantomData,
     ops::{Bound, Range, RangeBounds},
@@ -16,7 +16,7 @@ use crate::{
     RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, WTSupport, MAX_QUAD_LEVELS,
 };
 
-use super::{prefetch_support::PrefetchSupport, RSforWT};
+use super::{prefetch_support::PrefetchSupport, select_cursor_from_path, RSforWT};
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize, MemDbg, MemSize, Debug)]
 #[mem_size(flat)]
@@ -45,16 +45,17 @@ pub use hqwb::HqwtView;
 struct LenInfo(usize, u32); //symbol, len
 
 #[allow(clippy::identity_op)]
-fn craft_wm_codes(freq: &HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCode> {
+fn craft_wm_codes(lengths: &[(usize, u32)], sigma: usize) -> Vec<PrefixCode> {
     // count size of the alphabet
-    let alph_size = freq.len();
+    let alph_size = lengths.len();
 
-    let mut f = freq
+    let mut f = lengths
         .iter()
-        .map(|(&k, &v)| LenInfo(k, v * 2)) // each fragment is 2 bits
+        .map(|&(k, v)| LenInfo(k, v * 2)) // each fragment is 2 bits
         .collect::<Vec<_>>();
 
-    // Equal-length codes must be assigned identically by the owned and direct builders.
+    // Ties on the code length are broken by symbol, so that the same input
+    // always produces the same codes.
     f.sort_unstable_by_key(|x| (x.1, x.0));
 
     let mut c = vec![0; alph_size * 4];
@@ -92,6 +93,16 @@ fn craft_wm_codes(freq: &HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCode> {
     assignments
 }
 
+fn huffman_lengths(mut symbol_freqs: Vec<(usize, usize)>) -> Vec<(usize, u32)> {
+    // Make ties deterministic for the owned encoder and bounded writer.
+    symbol_freqs.sort_unstable_by_key(|&(symbol, f)| (f, symbol));
+    let (symbols, mut weights): (Vec<usize>, Vec<usize>) = symbol_freqs.into_iter().unzip();
+    Coding::from_sorted(BitsPerFragment(2), symbols.into_boxed_slice(), &mut weights)
+        .codes()
+        .map(|(&symbol, code)| (symbol, code.len))
+        .collect()
+}
+
 type DecodeTable<T> = Vec<Vec<(u32, T)>>;
 
 pub(super) fn huffman_tables<T>(
@@ -105,8 +116,13 @@ where
     if freqs.is_empty() {
         return Some((Vec::new(), Vec::new()));
     }
-    let lengths = Coding::from_frequencies_cloned(BitsPerFragment(2), freqs).code_lengths();
-    let max = lengths.values().copied().max()?;
+    let lengths = huffman_lengths(
+        freqs
+            .iter()
+            .map(|(&symbol, &count)| (symbol, count))
+            .collect(),
+    );
+    let max = lengths.iter().map(|&(_, len)| len).max()?;
     if max > u32::BITS / 2 {
         return None;
     }
@@ -163,14 +179,44 @@ where
             };
         }
 
-        let sigma = (*sequence.iter().max().unwrap()).as_();
-        let mut freqs = BTreeMap::new();
-        for &symbol in sequence.iter() {
-            *freqs.entry(symbol.as_()).or_insert(0) += 1;
+        let sigma = *sequence.iter().max().unwrap();
+        // Count symbol frequencies with a dense table: symbols are already
+        // used as indices in the code table, so this is O(sigma) space anyway.
+        let mut freqs = vec![0usize; sigma.as_() + 1];
+        for &c in sequence.iter() {
+            freqs[c.as_()] += 1;
         }
-        let (codes, codes_decode) =
-            huffman_tables(sigma, &freqs).expect("Huffman codes must fit in u32");
-        let n_levels = (codes_decode.len() - 1) / 2;
+
+        let lengths = huffman_lengths(
+            freqs
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, f)| f != 0)
+                .collect(),
+        );
+
+        let codes = craft_wm_codes(&lengths, sigma.as_());
+
+        // println!("{:?}", codes);
+
+        let max_len = codes
+            .iter()
+            .map(|x| x.len)
+            .max()
+            .expect("error while finding max code length") as usize;
+        let n_levels = max_len / 2; //we handle 2 bits for each level
+
+        let mut codes_decode = vec![Vec::default(); max_len + 1];
+        for (i, c) in codes.iter().enumerate() {
+            if c.len != 0 {
+                codes_decode[c.len as usize].push((c.content, i.as_()));
+            }
+        }
+
+        //sort codes to make it easier to search
+        for v in codes_decode.iter_mut() {
+            v.sort_by_key(|(x, _)| *x)
+        }
 
         let mut prefetch_support = Vec::with_capacity(n_levels); // used only if WITH_PREFETCH_SUPPORT
 
@@ -229,6 +275,27 @@ where
             phantom_data: PhantomData,
         }
     }
+
+    /// Iterates the positions of `symbol` in ascending order without allocating.
+    ///
+    /// Returns `None` if the symbol is absent, including in an empty tree.
+    /// The cursor computes the symbol's Huffman path once and reuses it for each select.
+    ///
+    /// ```
+    /// use qwt::HQWT512;
+    ///
+    /// let qwt = HQWT512::from(vec![1u8, 0, 1, 2, 1]);
+    /// assert!(qwt.select_cursor(1).unwrap().eq([0, 2, 4]));
+    /// ```
+    pub fn select_cursor(&self, symbol: T) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
+        let code = self.code_for_symbol(symbol)?;
+        if code.len > u32::BITS || code.len % 2 != 0 {
+            return None;
+        }
+
+        let levels = self.qvs.get(..code.len as usize / 2)?;
+        select_cursor_from_path(levels, self.n, |shift| ((code.content >> shift) & 3) as u8)
+    }
 }
 
 impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
@@ -237,6 +304,15 @@ where
     usize: AsPrimitive<T>,
     RS: WTSupport,
 {
+    #[inline]
+    fn code_for_symbol(&self, symbol: T) -> Option<&PrefixCode> {
+        let index: usize = symbol.as_();
+        if index.as_() != symbol {
+            return None;
+        }
+        self.codes_encode.get(index).filter(|code| code.len != 0)
+    }
+
     /// Returns the length of the indexed sequence.
     ///
     /// # Examples
@@ -439,14 +515,12 @@ where
     #[inline(always)]
     #[must_use]
     pub fn rank_prefetch(&self, symbol: T, i: usize) -> Option<usize> {
-        if i > self.n
-            || symbol.as_() >= self.codes_encode.len()
-            || self.codes_encode[symbol.as_()].len == 0
-        {
+        if i > self.n {
             return None;
         }
+        self.code_for_symbol(symbol)?;
 
-        // SAFETY: Check the above guarantees we are not out of bound
+        // SAFETY: The position and symbol were checked above.
         Some(unsafe { self.rank_prefetch_unchecked(symbol, i) })
     }
 
@@ -832,14 +906,12 @@ where
 
     #[inline(always)]
     fn rank(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if i > self.n
-            || symbol.as_() >= self.codes_encode.len()
-            || self.codes_encode[symbol.as_()].len == 0
-        {
+        if i > self.n {
             return None;
         }
+        self.code_for_symbol(symbol)?;
 
-        // SAFETY: Check above guarantees we are not out of bound
+        // SAFETY: The position and symbol were checked above.
         Some(unsafe { self.rank_unchecked(symbol, i) })
     }
 
@@ -922,12 +994,10 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if i >= self.n
-            || symbol.as_() >= self.codes_encode.len()
-            || self.codes_encode[symbol.as_()].len == 0
-        {
+        if i >= self.n {
             return None;
         }
+        let code = self.code_for_symbol(symbol)?;
 
         if self.n_levels > MAX_QUAD_LEVELS {
             return None;
@@ -935,7 +1005,6 @@ where
         let mut path_off = [0usize; MAX_QUAD_LEVELS];
         let mut rank_path_off = [0usize; MAX_QUAD_LEVELS];
 
-        let code = &self.codes_encode[symbol.as_()];
         let mut shift: i64 = code.len as i64 - 2;
         let repr = code.content;
 

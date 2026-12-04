@@ -74,12 +74,12 @@ pub fn write_qwtb<const B: usize>(
 /// domain (no caller-side symbol validation needed). It is an allocation-capacity
 /// bound for the builder's data structures, not an RSS or allocator limit. It
 /// excludes caller-owned values, path storage, allocator overhead and OS caches.
-/// The estimate assumes the audited Rust collection layouts/growth (Rust 1.100)
-/// and coding implementation (`minimum_redundancy` 0.3.4, `co_sort` 0.2.0):
-/// under 4 MiB for the frequency tree, 4 MiB for the code-length hash table
-/// including growth, 3 MiB for sorting/coding work arrays, and 5 MiB for the
-/// encode/decode tables, encoded header (including growth) and fixed-size state.
-/// Recheck the bound when changing these implementations.
+/// For Rust 1.98 and `minimum_redundancy` 0.3.4, budget less than 4 MiB
+/// for the frequency tree, 7 MiB for sorting/coding (including frequency pairs,
+/// split arrays, code lengths, and assignment work arrays), and 5 MiB for the
+/// code tables, encoded header, and fixed-size state. These conservative
+/// capacity allowances include temporary vector growth; they are not measured
+/// peaks or a guarantee for other collection/dependency implementations.
 pub fn write_hqwb<const B: usize>(
     input: impl Read,
     output: impl AsRef<Path>,
@@ -304,7 +304,7 @@ fn build<const B: usize, R: Read>(
         let levels = decode.len().saturating_sub(1) / 2;
         (
             levels,
-            huff_header::<u32, B>(n, levels, &codes, &decode),
+            huff_header::<u32, B>(n, levels, &codes, &decode, &[]),
             HUFF_LEVEL,
             codes,
         )
