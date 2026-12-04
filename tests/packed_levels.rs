@@ -6,21 +6,57 @@ use qwt::{AccessQuad, HqwtView, QwtView, RankQuad, SelectQuad};
 #[repr(align(64))]
 struct Aligned<const N: usize>([u8; N]);
 
+// Compose the stored relative counters with at most two fused line ranks.
+fn prefix_in_superblock<const B: usize>(
+    level: &SliceRSQVector<'_, B>,
+    end: usize,
+) -> Option<[usize; 4]> {
+    if end > level.len() {
+        return None;
+    }
+    let sb = level.superblocks().get(end / (8 * B))?;
+    let block = end / B % 8;
+    let mut ranks = std::array::from_fn(|d| sb.block_counter(d as u8, block).unwrap());
+    let mut start = end / B * B;
+    while start < end {
+        let counts = level.data_lines()[start / 256].rank_all((end - start).min(256))?;
+        for (rank, count) in ranks.iter_mut().zip(counts) {
+            *rank += count;
+        }
+        start += 256;
+    }
+    Some(ranks)
+}
+
 fn check_level<const B: usize>(level: &SliceRSQVector<'_, B>) {
     let mut positions: [Vec<usize>; 4] = Default::default();
+    let mut prefix = [0; 4];
     assert_eq!(level.data_lines().len(), level.len().div_ceil(256));
     for (line_idx, line) in level.data_lines().iter().enumerate() {
+        let masks: [(u128, u128); 4] =
+            std::array::from_fn(|digit| line.select_masks(digit as u8).unwrap());
+        assert_eq!(line.select_masks(4), None);
+        assert_eq!(line.select_masks(u8::MAX), None);
         let mut ranks = [0; 4];
         for slot in 0..256 {
             assert_eq!(line.rank_all(slot), Some(ranks));
             let digit = line.get(slot).unwrap();
+            for (d, &(first, second)) in masks.iter().enumerate() {
+                let mask = if slot < 128 { first } else { second };
+                assert_eq!((mask >> (slot % 128)) & 1 != 0, d == digit as usize);
+            }
             assert_eq!(line.rank(digit, slot), Some(ranks[digit as usize]));
             assert_eq!(line.select(digit, ranks[digit as usize]), Some(slot));
             ranks[digit as usize] += 1;
             let pos = line_idx * 256 + slot;
             if pos < level.len() {
+                if pos % (8 * B) == 0 {
+                    prefix = [0; 4];
+                }
+                assert_eq!(prefix_in_superblock(level, pos), Some(prefix));
                 assert_eq!(level.get(pos), Some(digit));
                 positions[digit as usize].push(pos);
+                prefix[digit as usize] += 1;
             }
         }
         assert_eq!(line.rank_all(256), Some(ranks));
@@ -32,6 +68,12 @@ fn check_level<const B: usize>(level: &SliceRSQVector<'_, B>) {
         assert_eq!(line.select(0, usize::MAX), None);
         assert_eq!(line.get(256), None);
     }
+    if level.len() % (8 * B) == 0 {
+        prefix = [0; 4];
+    }
+    assert_eq!(prefix_in_superblock(level, level.len()), Some(prefix));
+    assert_eq!(prefix_in_superblock(level, level.len() + 1), None);
+    assert_eq!(prefix_in_superblock(level, usize::MAX), None);
     assert_eq!(level.get(level.len()), None);
 
     let mut total = 0;

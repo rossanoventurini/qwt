@@ -287,7 +287,11 @@ index (root first). Use `level.len()` for its logical length: Huffman levels
 can shrink, and the last packed data line can contain arbitrary padding.
 Line rank counts an exclusive prefix; line select uses zero-based occurrence
 indices. Use the level's `RankQuad` and `SelectQuad` methods if you want queries
-bounded by its logical length. The packed slices borrow the original bytes.
+bounded by its logical length. For a four-digit prefix within a superblock,
+combine its block-start `block_counter` values with `DataLine::rank_all` on
+at most two lines. Callers with their own select dispatch can obtain a digit's
+two 128-bit match masks with `DataLine::select_masks`. The packed slices borrow
+the original bytes.
 
 ## <a name="bib">Bibliography</a>
 1. Roberto Grossi, Ankur Gupta, and Jeffrey Scott Vitter. *High-order entropy-compressed text indexes.* In SODA, pages 841–850. ACM/SIAM, 2003.

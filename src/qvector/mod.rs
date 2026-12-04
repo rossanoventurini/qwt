@@ -53,10 +53,7 @@ impl DataLine {
     /// digit or a missing occurrence.
     #[inline]
     pub fn select(&self, digit: u8, mut occurrence: usize) -> Option<usize> {
-        if digit >= 4 {
-            return None;
-        }
-        let (first, second) = self.normalize(digit);
+        let (first, second) = self.select_masks(digit)?;
         for (half, bits) in [first, second].into_iter().enumerate() {
             let count = bits.count_ones() as usize;
             if occurrence < count {
@@ -66,6 +63,14 @@ impl DataLine {
             occurrence -= count;
         }
         None
+    }
+
+    /// Returns the matching slots for `digit`, or `None` if `digit >= 4`.
+    /// Bit `b` of the first mask represents slot `b`; bit `b` of the second
+    /// represents slot `128 + b`. Both masks include physical padding.
+    #[inline]
+    pub fn select_masks(&self, digit: u8) -> Option<(u128, u128)> {
+        (digit < 4).then(|| self.normalize(digit))
     }
 
     const MASK: u128 = 3;
