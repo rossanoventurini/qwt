@@ -272,6 +272,18 @@ fn test_serialize() {
     assert_eq!(des_qwt, qwt);
 }
 
+#[test]
+fn test_construction_is_deterministic() {
+    // Many symbols with tied frequencies: before, the order of a HashMap
+    // decided which of them got which code.
+    let sequence = (0u16..300).cycle().take(300 * 16).collect::<Vec<_>>();
+    let expected = bincode::serialize(&HQWT256::from(sequence.clone())).unwrap();
+    for _ in 0..8 {
+        let serialized = bincode::serialize(&HQWT256::from(sequence.clone())).unwrap();
+        assert_eq!(serialized, expected);
+    }
+}
+
 fn gen_seq(n: usize, sigma: usize) -> Vec<u64> {
     let mut rng = rand::rng();
     (0..n).map(|_| rng.random_range(0..sigma) as u64).collect()
