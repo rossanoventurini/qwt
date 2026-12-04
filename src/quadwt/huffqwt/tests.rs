@@ -36,6 +36,19 @@ fn test_small() {
 }
 
 #[test]
+fn wide_symbol_does_not_alias_symbol_zero() {
+    let qwt = HQWT256::from(vec![0u128, 1, 0, 2]);
+    assert_eq!(qwt.rank(0, 1), Some(1));
+    assert_eq!(qwt.rank_prefetch(0, 1), Some(1));
+    assert_eq!(qwt.select(0, 0), Some(0));
+
+    let absent = 1u128 << usize::BITS;
+    assert_eq!(qwt.rank(absent, 1), None);
+    assert_eq!(qwt.rank_prefetch(absent, 1), None);
+    assert_eq!(qwt.select(absent, 0), None);
+}
+
+#[test]
 fn test_occs_range() {
     let data: [u8; 9] = [1, 0, 1, 0, 3, 4, 5, 3, 7];
     let qwt = HuffQWaveletTree::<_, RSQVector512>::new(&mut data.clone());

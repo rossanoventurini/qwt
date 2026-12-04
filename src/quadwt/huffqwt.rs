@@ -235,6 +235,15 @@ where
         }
     }
 
+    #[inline]
+    fn code_for_symbol(&self, symbol: T) -> Option<&PrefixCode> {
+        let index: usize = symbol.as_();
+        if index.as_() != symbol {
+            return None;
+        }
+        self.codes_encode.get(index).filter(|code| code.len != 0)
+    }
+
     /// Returns the length of the indexed sequence.
     ///
     /// # Examples
@@ -437,14 +446,12 @@ where
     #[inline(always)]
     #[must_use]
     pub fn rank_prefetch(&self, symbol: T, i: usize) -> Option<usize> {
-        if i > self.n
-            || symbol.as_() >= self.codes_encode.len()
-            || self.codes_encode[symbol.as_()].len == 0
-        {
+        if i > self.n {
             return None;
         }
+        self.code_for_symbol(symbol)?;
 
-        // SAFETY: Check the above guarantees we are not out of bound
+        // SAFETY: The position and symbol were checked above.
         Some(unsafe { self.rank_prefetch_unchecked(symbol, i) })
     }
 
@@ -830,14 +837,12 @@ where
 
     #[inline(always)]
     fn rank(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if i > self.n
-            || symbol.as_() >= self.codes_encode.len()
-            || self.codes_encode[symbol.as_()].len == 0
-        {
+        if i > self.n {
             return None;
         }
+        self.code_for_symbol(symbol)?;
 
-        // SAFETY: Check above guarantees we are not out of bound
+        // SAFETY: The position and symbol were checked above.
         Some(unsafe { self.rank_unchecked(symbol, i) })
     }
 
@@ -920,9 +925,7 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if symbol.as_() >= self.codes_encode.len() || self.codes_encode[symbol.as_()].len == 0 {
-            return None;
-        }
+        let code = self.code_for_symbol(symbol)?;
 
         if self.n_levels > MAX_QUAD_LEVELS {
             return None;
@@ -930,7 +933,6 @@ where
         let mut path_off = [0usize; MAX_QUAD_LEVELS];
         let mut rank_path_off = [0usize; MAX_QUAD_LEVELS];
 
-        let code = &self.codes_encode[symbol.as_()];
         let mut shift: i64 = code.len as i64 - 2;
         let repr = code.content;
 
