@@ -16,7 +16,9 @@ use crate::{AccessQuad, RankQuad, SelectQuad, WTSupport};
 /// Alternative representations to support Rank/Select queries at the level of blocks
 mod rs_support_plain;
 use rs_support_plain::RSSupportPlain;
-pub(crate) use rs_support_plain::SuperblockPlain;
+pub(crate) use rs_support_plain::{
+    rank_payloads, sample_count, RankPayload, SuperblockPlain, BLOCKS_IN_SUPERBLOCK, MAX_LEVEL_LEN,
+};
 
 /// Possible specializations which provide different space/time trade-offs.
 pub type RSQVector256 = OwnedRSQVector<256>;

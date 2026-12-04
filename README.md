@@ -300,6 +300,41 @@ necessarily 64-byte aligned: write it as a whole file for mapping (or copy it
 into aligned storage) before borrowing a nonempty index. Use the matching
 symbol type and block size to reopen it. This does not change Serde serialization.
 
+## Building a mapped index directly
+
+Use `write_qwtb` or `write_hqwb` when you have a stream of little-endian
+`u32` symbols and want a v1 file without building an owned tree or a complete
+encoded `Vec`. For example:
+
+```rust,no_run
+use qwt::{write_qwtb, MappedBuildOptions};
+use std::{fs::File, path::Path};
+
+write_qwtb::<512>(File::open("symbols.u32le")?, "index.qwtb", MappedBuildOptions {
+    scratch_dir: Path::new("/scratch"),
+    io_buffer_bytes: 256 * 1024,
+    max_scratch_bytes: 8 * 1024 * 1024 * 1024,
+})?;
+# Ok::<(), std::io::Error>(())
+```
+
+Use `QwtView::<u32, 512>` to reopen this example. Both writers support 256-
+and 512-symbol blocks. They spool the input and stable-partition it on disk,
+keeping at most two generations of symbols at once. The cap counts four
+logical bytes per retained symbol across those generations, including pending
+buffered writes. A cap of eight bytes per input symbol suffices; one-level
+indexes need only four. It excludes the source stream, destination-side
+staging file, and published index, and does not measure allocated disk blocks.
+The destination filesystem must accommodate the index independently.
+
+`io_buffer_bytes` limits builder-owned I/O buffer capacity, not total process
+memory. The writer also retains fixed-size records and v1 metadata; HQWB
+additionally uses memory proportional to the largest symbol plus one for
+Huffman tables (maximum symbol 65,534). Caller-owned source buffers and OS
+page cache are not included. The writer drops scratch files on success and
+error, syncs the completed index before installing it without overwriting an
+existing destination, and does not sync the destination's parent directory.
+
 ## <a name="bib">Bibliography</a>
 1. Roberto Grossi, Ankur Gupta, and Jeffrey Scott Vitter. *High-order entropy-compressed text indexes.* In SODA, pages 841–850. ACM/SIAM, 2003.
 2. Francisco Claude, Gonzalo Navarro, and Alberto Ordóñez Pereira. *The wavelet matrix: An efficient wavelet tree for large alphabets.* Information Systems, 47:15–32, 2015.

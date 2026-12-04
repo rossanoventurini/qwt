@@ -54,7 +54,7 @@ impl DataLine {
 
     // Set the position `i` to `symbol`
     #[inline]
-    fn set_symbol(&mut self, symbol: u8, i: u8) {
+    pub(crate) fn set_symbol(&mut self, symbol: u8, i: u8) {
         // The higher bit is placed in the first two words,
         // the lower bit is placed in the second two words.
 

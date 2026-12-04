@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt::Debug,
     marker::PhantomData,
     ops::{Bound, Range, RangeBounds},
@@ -39,22 +39,23 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
     prefetch_support: Option<Vec<PrefetchSupport>>,
 }
 
-mod hqwb;
+pub(super) mod hqwb;
 pub use hqwb::HqwtView;
 
 struct LenInfo(usize, u32); //symbol, len
 
 #[allow(clippy::identity_op)]
-fn craft_wm_codes(freq: &mut HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCode> {
+fn craft_wm_codes(freq: &HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCode> {
     // count size of the alphabet
-    let alph_size = freq.iter().count();
+    let alph_size = freq.len();
 
     let mut f = freq
         .iter()
         .map(|(&k, &v)| LenInfo(k, v * 2)) // each fragment is 2 bits
         .collect::<Vec<_>>();
 
-    f.sort_by_key(|x| x.1);
+    // Equal-length codes must be assigned identically by the owned and direct builders.
+    f.sort_unstable_by_key(|x| (x.1, x.0));
 
     let mut c = vec![0; alph_size * 4];
     let mut assignments = vec![PrefixCode { content: 0, len: 0 }; sigma + 1];
@@ -89,6 +90,37 @@ fn craft_wm_codes(freq: &mut HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCod
     }
 
     assignments
+}
+
+type DecodeTable<T> = Vec<Vec<(u32, T)>>;
+
+pub(super) fn huffman_tables<T>(
+    sigma: usize,
+    freqs: &BTreeMap<usize, usize>,
+) -> Option<(Vec<PrefixCode>, DecodeTable<T>)>
+where
+    usize: AsPrimitive<T>,
+    T: Copy + 'static,
+{
+    if freqs.is_empty() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let lengths = Coding::from_frequencies_cloned(BitsPerFragment(2), freqs).code_lengths();
+    let max = lengths.values().copied().max()?;
+    if max > u32::BITS / 2 {
+        return None;
+    }
+    let codes = craft_wm_codes(&lengths, sigma);
+    let mut decode = vec![Vec::new(); 2 * max as usize + 1];
+    for (i, code) in codes.iter().enumerate() {
+        if code.len != 0 {
+            decode[code.len as usize].push((code.content, i.as_()));
+        }
+    }
+    for bucket in &mut decode {
+        bucket.sort_unstable_by_key(|(content, _)| *content);
+    }
+    Some((codes, decode))
 }
 
 impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
@@ -131,56 +163,14 @@ where
             };
         }
 
-        let sigma = *sequence.iter().max().unwrap();
-        //count symbol frequences
-        let freqs = sequence.iter().fold(HashMap::new(), |mut map, &c| {
-            *map.entry(c.as_()).or_insert(0usize) += 1;
-            map
-        });
-
-        // println!("entropy: {}", Frequencies::entropy(&freqs));
-
-        // println!("freqs: {:?}", &freqs);
-
-        // let tot_occs = sequence.len();
-        // println!("total occurrences: {}", tot_occs);
-
-        let mut lengths =
-            Coding::from_frequencies_cloned(BitsPerFragment(2), &freqs).code_lengths();
-
-        // println!("lengths: {:?}", &lengths);
-
-        // let mut awpl = 0;
-
-        // for (&k, &v) in lengths.iter() {
-        //     // println!("{} {} {}", &k, &v, freqs[&k]);
-        //     awpl += v as usize * 2 * freqs[&k];
-        // }
-
-        // println!("awpl in bits: {}", awpl as f64 / tot_occs as f64);
-
-        let codes = craft_wm_codes(&mut lengths, sigma.as_());
-
-        // println!("{:?}", codes);
-
-        let max_len = codes
-            .iter()
-            .map(|x| x.len)
-            .max()
-            .expect("error while finding max code length") as usize;
-        let n_levels = max_len / 2; //we handle 2 bits for each level
-
-        let mut codes_decode = vec![Vec::default(); max_len + 1];
-        for (i, c) in codes.iter().enumerate() {
-            if c.len != 0 {
-                codes_decode[c.len as usize].push((c.content, i.as_()));
-            }
+        let sigma = (*sequence.iter().max().unwrap()).as_();
+        let mut freqs = BTreeMap::new();
+        for &symbol in sequence.iter() {
+            *freqs.entry(symbol.as_()).or_insert(0) += 1;
         }
-
-        //sort codes to make it easier to search
-        for v in codes_decode.iter_mut() {
-            v.sort_by_key(|(x, _)| *x)
-        }
+        let (codes, codes_decode) =
+            huffman_tables(sigma, &freqs).expect("Huffman codes must fit in u32");
+        let n_levels = (codes_decode.len() - 1) / 2;
 
         let mut prefetch_support = Vec::with_capacity(n_levels); // used only if WITH_PREFETCH_SUPPORT
 

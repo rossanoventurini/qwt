@@ -141,103 +141,90 @@ impl<const B_SIZE: usize, SB: AsRef<[SuperblockPlain]>, SS: AsRef<[u32]>>
 
 impl<const B_SIZE: usize> RSSupportPlain<B_SIZE> {
     fn build(qv: &QVector) -> Self {
-        assert!(qv.len() < (1 << std::cmp::min(43, usize::BITS - 4))); // TODO: refine upper limit for 32 bit
-
-        assert!(
-            (B_SIZE == 256) | (B_SIZE == 512),
-            "Block size is either 256 or 512 symbols."
-        );
-
-        // A counter for each symbol
-        //    - from the beginning of the sequence
-        //    - from the beginning of the superblock
-        let mut superblock_counters = [0; 4];
-        let mut block_counters = [0; 4];
-        let mut occs = [0; 4];
-
-        // Sample superblock ids for each symbol at every SELECT_SAMPLES occurrence
-        let mut select_samples: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-
-        // Number of symbols in each superblock
-        let superblock_size: usize = Self::BLOCKS_IN_SUPERBLOCK * B_SIZE;
-        let n_superblocks = (qv.len() + superblock_size) / superblock_size;
-        let mut superblocks = Vec::<SuperblockPlain>::with_capacity(n_superblocks);
-
-        for i in 0..qv.len() + 1 {
-            // Need position qv.len() to make last superblock if needed
-
-            if i % superblock_size == 0 {
-                superblocks.push(SuperblockPlain::new(&superblock_counters));
-                block_counters = [0; 4]; // reset block counters
-            }
-
-            if i % B_SIZE == 0 {
-                // Start a new block and add occs in the block to its counter
-                let block_id = (i / B_SIZE) % Self::BLOCKS_IN_SUPERBLOCK;
-
-                superblocks
-                    .last_mut()
-                    .unwrap()
-                    .set_block_counters(block_id, &block_counters);
-
-                for symbol in 0..4u8 {
-                    // just check if everything is ok
-                    debug_assert_eq!(
-                        block_counters[symbol as usize],
-                        superblocks
-                            .last()
-                            .unwrap()
-                            .get_block_counter(symbol, block_id)
-                    );
+        assert!(qv.len() < MAX_LEVEL_LEN);
+        assert!(matches!(B_SIZE, 256 | 512));
+        let mut superblocks = Vec::with_capacity(qv.len() / (B_SIZE * BLOCKS_IN_SUPERBLOCK) + 1);
+        let mut select_samples: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::new());
+        rank_payloads::<B_SIZE, std::convert::Infallible>(
+            qv.len(),
+            |i| Ok(unsafe { qv.get_unchecked(i) } as usize),
+            |item| {
+                match item {
+                    RankPayload::Superblock(block) => superblocks.push(block),
+                    RankPayload::Sample(symbol, id) => select_samples[symbol].push(id),
                 }
-            }
-
-            if i < qv.len() {
-                // Safety: We are sure to be not out of bound
-                let symbol = unsafe { qv.get_unchecked(i) as usize };
-
-                if occs[symbol] % Self::SELECT_NUM_SAMPLES == 0 {
-                    // we store a superblock id in a u32. Make sure it fits.
-                    debug_assert!(Self::superblock_index(i) <= u32::MAX as usize);
-                    debug_assert!(Self::superblock_index(i) < superblocks.len());
-                    select_samples[symbol].push(Self::superblock_index(i) as u32);
-                }
-
-                superblock_counters[symbol] += 1;
-                block_counters[symbol] += 1;
-                occs[symbol] += 1;
-            }
-        }
-
-        // Fill the next blocks with max occurrences. This is a sentinel for `select` query algorithm.
-        let next_block_id = (qv.len() / B_SIZE) % Self::BLOCKS_IN_SUPERBLOCK + 1;
-
-        if next_block_id < Self::BLOCKS_IN_SUPERBLOCK {
-            superblocks
-                .last_mut()
-                .unwrap()
-                .set_block_counters(next_block_id, &block_counters);
-        }
-
-        // Add a sentinel for select_samples
-        for sample in &mut select_samples {
-            if sample.is_empty() {
-                // always sample at least once
-                sample.push(0);
-            }
-            sample.push(superblocks.len() as u32 - 1); // sentinel
-        }
-
+                Ok(())
+            },
+        )
+        .unwrap();
         Self {
             superblocks: superblocks.into_boxed_slice(),
-            select_samples: select_samples
-                .into_iter()
-                .map(|sample| sample.into_boxed_slice())
-                .collect::<Vec<_>>()
-                .try_into()
-                .unwrap(), // all this just to convert Vecs into boxed slices (and because we cannot collect into an array directly)
+            select_samples: select_samples.map(Vec::into_boxed_slice),
         }
     }
+}
+
+pub(crate) const MAX_LEVEL_LEN: usize = 1
+    << if usize::BITS - 4 < 43 {
+        usize::BITS - 4
+    } else {
+        43
+    };
+pub(crate) const SELECT_NUM_SAMPLES: usize = 1 << 13;
+pub(crate) const BLOCKS_IN_SUPERBLOCK: usize = 8;
+
+pub(crate) const fn sample_count(total: usize) -> usize {
+    total.saturating_sub(1) / SELECT_NUM_SAMPLES + 2
+}
+
+pub(crate) enum RankPayload {
+    Superblock(SuperblockPlain),
+    Sample(usize, u32),
+}
+
+// Consume the digits once, retaining just the current superblock and counters.
+pub(crate) fn rank_payloads<const B: usize, E>(
+    n: usize,
+    mut digit: impl FnMut(usize) -> Result<usize, E>,
+    mut emit: impl FnMut(RankPayload) -> Result<(), E>,
+) -> Result<(), E> {
+    use RankPayload::*;
+    let size = B * BLOCKS_IN_SUPERBLOCK;
+    let mut totals = [0; 4];
+    let mut local = [0; 4];
+    let mut current = SuperblockPlain::new(&totals);
+    for i in 0..=n {
+        if i != 0 && i.is_multiple_of(size) {
+            emit(Superblock(current))?;
+            current = SuperblockPlain::new(&totals);
+            local = [0; 4];
+        }
+        if i.is_multiple_of(B) {
+            let block = (i % size) / B;
+            current.set_block_counters(block, &local);
+            debug_assert!((0..4).all(|s| current.get_block_counter(s, block) == local[s as usize]));
+        }
+        if i != n {
+            let s = digit(i)?;
+            if totals[s] % SELECT_NUM_SAMPLES == 0 {
+                emit(Sample(s, (i / size) as u32))?;
+            }
+            totals[s] += 1;
+            local[s] += 1;
+        }
+    }
+    let next_block = (n % size) / B + 1;
+    if next_block < BLOCKS_IN_SUPERBLOCK {
+        current.set_block_counters(next_block, &local);
+    }
+    emit(Superblock(current))?;
+    for (s, total) in totals.into_iter().enumerate() {
+        if total == 0 {
+            emit(Sample(s, 0))?;
+        }
+        emit(Sample(s, (n / size) as u32))?;
+    }
+    Ok(())
 }
 
 impl<'a, const B: usize> RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]> {
@@ -285,9 +272,7 @@ impl<'a, const B: usize> RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]> {
             let count = totals[symbol];
             offset += count;
             let last = superblocks.len() - 1;
-            if samples.len() != count.saturating_sub(1) / Self::SELECT_NUM_SAMPLES + 2
-                || samples.last().copied()? as usize != last
-            {
+            if samples.len() != sample_count(count) || samples.last().copied()? as usize != last {
                 return None;
             }
             if count == 0 {
@@ -316,8 +301,8 @@ impl<'a, const B: usize> RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]> {
 }
 
 impl<const B_SIZE: usize, SB, SS> RSSupportPlain<B_SIZE, SB, SS> {
-    const SELECT_NUM_SAMPLES: usize = 1 << 13;
-    const BLOCKS_IN_SUPERBLOCK: usize = 8; // Number of blocks in each superblock
+    const SELECT_NUM_SAMPLES: usize = SELECT_NUM_SAMPLES;
+    const BLOCKS_IN_SUPERBLOCK: usize = BLOCKS_IN_SUPERBLOCK;
 
     #[inline(always)]
     fn superblock_index(i: usize) -> usize {
