@@ -146,3 +146,25 @@ fn test_set_symbol() {
 
     println!("got bit: {:?}", dl.get(i));
 }
+
+#[test]
+fn deserialize_rejects_length_beyond_data() {
+    #[derive(serde::Serialize)]
+    struct BitVectorSerde {
+        data: Box<[DataLine]>,
+        n_bits: usize,
+        count_ones: usize,
+    }
+
+    let bytes = bincode::serialize(&BitVectorSerde {
+        data: Box::new([]),
+        n_bits: 1,
+        count_ones: 0,
+    })
+    .unwrap();
+    assert!(bincode::deserialize::<BitVector>(&bytes).is_err());
+
+    let bv: BitVector = [true, false, true].into_iter().collect();
+    let bytes = bincode::serialize(&bv).unwrap();
+    assert_eq!(bincode::deserialize::<BitVector>(&bytes).unwrap(), bv);
+}

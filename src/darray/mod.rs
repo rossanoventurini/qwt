@@ -62,8 +62,6 @@ use crate::utils::select_in_word;
 use crate::{AccessBin, BitVector, SelectBin};
 use mem_dbg::{MemDbg, MemSize};
 use serde::{Deserialize, Serialize};
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::_popcnt64;
 
 const BLOCK_SIZE: usize = 1024;
 const SUBBLOCK_SIZE: usize = 32;
@@ -392,17 +390,7 @@ impl<const SELECT0_SUPPORT: bool> DArray<SELECT0_SUPPORT> {
         };
 
         loop {
-            let popcnt;
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                popcnt = word.count_ones() as usize;
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                unsafe {
-                    popcnt = _popcnt64(word as i64) as usize;
-                }
-            }
+            let popcnt = word.count_ones() as usize;
             if reminder < popcnt {
                 break;
             }

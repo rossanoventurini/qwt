@@ -17,6 +17,9 @@ pub use rs_support_plain::{RSSupportPlain, SuperblockPlain};
 pub type RSQVector256 = RSQVector<RSSupportPlain<256>>;
 pub type RSQVector512 = RSQVector<RSSupportPlain<512>>;
 
+/// Data lines `select_after` scans before falling back to sampled `select`.
+const SELECT_AFTER_MAX_LINES: usize = 4;
+
 /// The generic `S` is the data structure used to provide rank/select
 /// support at the level of blocks.
 #[derive(Default, Clone, PartialEq, Debug, Serialize, MemSize, MemDbg, Deserialize)]
@@ -337,7 +340,7 @@ impl<S> AccessQuad for RSQVector<S> {
 
 impl<S: RSSupport> RankQuad for RSQVector<S> {
     /// Returns rank of `symbol` up to position `i` **excluded**.
-    /// Returns `None` if out of bounds.
+    /// Returns `None` if `i` is out of bounds or `symbol` is not in [0..3].
     ///
     /// # Examples
     /// ```
@@ -353,10 +356,10 @@ impl<S: RSSupport> RankQuad for RSQVector<S> {
     /// ```
     #[inline(always)]
     fn rank(&self, symbol: u8, i: usize) -> Option<usize> {
-        if i > self.qv.len() {
+        if symbol > 3 || i > self.qv.len() {
             return None;
         }
-        // Safety: The check above guarantees we are not out of bound
+        // Safety: The checks above guarantee a valid symbol and position.
         Some(unsafe { self.rank_unchecked(symbol, i) })
     }
 
@@ -440,17 +443,15 @@ impl<S: RSSupport> SelectQuad for RSQVector<S> {
     /// Returns the position of the `i+1`th occurrence of `symbol`.
     ///
     /// # Safety
-    /// Calling this method with a value of `i` which is larger than the number of
-    /// occurrences of the `symbol` or if `symbol is larger than 3 is
-    /// undefined behavior.
+    /// Calling this method when the `i+1`th occurrence of `symbol` does not exist,
+    /// or when `symbol` is larger than 3, is undefined behavior.
     ///
     /// In the current implementation there is no reason to prefer this unsafe select
     /// over the safe one.
     #[inline]
     unsafe fn select_unchecked(&self, symbol: u8, i: usize) -> usize {
         debug_assert!(symbol <= 3);
-        debug_assert!(i > 0);
-        debug_assert!(self.occs(symbol) <= Some(i));
+        debug_assert!(i < unsafe { self.occs_unchecked(symbol) });
 
         self.select(symbol, i).unwrap()
     }
@@ -527,6 +528,52 @@ impl<S: RSSupport> WTSupport for RSQVector<S> {
         if S::BLOCK_SIZE == 512 {
             prefetch_read_NTA(&self.qv.data, if line_id > 0 { line_id - 1 } else { 0 });
         }
+    }
+
+    /// Scans at most `SELECT_AFTER_MAX_LINES` data lines forward from `prev`,
+    /// then falls back to sampled `select`. This is fast for nearby
+    /// occurrences and bounded for sparse ones.
+    #[inline]
+    fn select_after(&self, symbol: u8, i: usize, prev: usize, prev_i: usize) -> Option<usize> {
+        if symbol > 3 || prev_i >= i || prev >= self.qv.len() {
+            return self.select(symbol, i);
+        }
+
+        let mut advance = i - prev_i;
+        let mut next = prev + 1;
+        let scan_end = ((next >> 8) + SELECT_AFTER_MAX_LINES)
+            .saturating_mul(256)
+            .min(self.qv.len());
+        while next < scan_end {
+            let line_id = next >> 8;
+            let (mut word_0, mut word_1) = self.qv.data[line_id].normalize(symbol);
+            let offset = next & 255;
+            if offset < 128 {
+                word_0 &= u128::MAX << offset;
+            } else {
+                word_0 = 0;
+                word_1 &= u128::MAX << (offset - 128);
+            }
+
+            for (word, base) in [(word_0, 0), (word_1, 128)] {
+                // The next occurrence is the common cursor step: skip popcount.
+                if advance == 1 && word != 0 {
+                    let pos = line_id * 256 + base + word.trailing_zeros() as usize;
+                    return (pos < self.qv.len()).then_some(pos);
+                }
+                let cnt = word.count_ones() as usize;
+                if advance <= cnt {
+                    let pos = line_id * 256
+                        + base
+                        + select_in_word_u128(word, (advance - 1) as u64) as usize;
+                    // Matches in the zero padding of the last line are not occurrences.
+                    return (pos < self.qv.len()).then_some(pos);
+                }
+                advance -= cnt;
+            }
+            next = (line_id + 1) * 256;
+        }
+        self.select(symbol, i)
     }
 }
 
@@ -605,6 +652,18 @@ mod tests {
         assert_eq!(rsqv.rank(1, 256), Some(0));
         assert_eq!(rsqv.rank(2, 256), Some(0));
         assert_eq!(rsqv.rank(3, 256), Some(0));
+    }
+
+    #[test]
+    fn test_rank_rejects_invalid_symbols<D>()
+    where
+        D: From<QVector> + RankQuad,
+    {
+        let qv: QVector = [0, 1, 2, 3].into_iter().collect();
+        let rsqv = D::from(qv);
+
+        assert_eq!(rsqv.rank(4, 0), None);
+        assert_eq!(rsqv.rank(u8::MAX, 4), None);
     }
 
     #[test]

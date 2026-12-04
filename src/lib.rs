@@ -10,6 +10,9 @@ pub use qvector::{DataLine, QVector, QVectorBuilder};
 use std::marker::PhantomData;
 use std::ops::{Range, RangeBounds};
 
+/// Maximum number of 2-bit levels needed by the widest supported integer.
+pub(crate) const MAX_QUAD_LEVELS: usize = u128::BITS as usize / 2;
+
 pub mod bitvector;
 #[deprecated(since = "0.5.0", note = "renamed to `qwt::narrow::RS`")]
 pub use bitvector::narrow::RS as RSNarrow;
@@ -296,6 +299,21 @@ pub trait WTSupport: AccessQuad + RankQuad + SelectQuad {
 
     /// Prefetches data containing the position `pos`.
     fn prefetch_data(&self, pos: usize);
+
+    /// Returns the position of the `i+1`th occurrence of `symbol`, given that
+    /// its `prev_i+1`th occurrence is at position `prev`.
+    ///
+    /// Implementations may scan forward from `prev` when the answer is close.
+    /// The default ignores the hint and calls `select`.
+    ///
+    /// The hint is not checked: if `prev` is not the position of occurrence
+    /// `prev_i`, the result is unspecified.
+    #[doc(hidden)]
+    #[inline]
+    fn select_after(&self, symbol: u8, i: usize, prev: usize, prev_i: usize) -> Option<usize> {
+        let _ = (prev, prev_i);
+        self.select(symbol, i)
+    }
 }
 
 pub trait BinWTSupport: AccessBin + RankBin + SelectBin {}

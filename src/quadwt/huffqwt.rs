@@ -1,21 +1,24 @@
-use super::prefetch_support::PrefetchSupport;
-use super::RSforWT;
-use crate::utils::stable_partition_of_4_with_codes;
-use crate::{
-    AccessUnsigned, OccsRangeUnsigned, QVectorBuilder, RankUnsigned, SelectUnsigned, WTIndexable,
-    WTIterator,
+use std::{
+    fmt::Debug,
+    marker::PhantomData,
+    ops::{Bound, Range, RangeBounds},
+    vec,
 };
+
 use mem_dbg::{MemDbg, MemSize};
 use minimum_redundancy::{BitsPerFragment, Coding};
 use num_traits::AsPrimitive;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fmt::Debug;
-use std::marker::PhantomData;
-use std::ops::{Bound, Range, RangeBounds};
-use std::vec;
+
+use crate::{
+    utils::stable_partition_of_4_with_codes, AccessUnsigned, OccsRangeUnsigned, QVectorBuilder,
+    RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, MAX_QUAD_LEVELS,
+};
+
+use super::{prefetch_support::PrefetchSupport, select_cursor_from_path, RSforWT};
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize, MemDbg, MemSize, Debug)]
+#[mem_size(flat)]
 pub struct PrefixCode {
     pub content: u32,
     pub len: u32,
@@ -38,16 +41,18 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
 struct LenInfo(usize, u32); // symbol, len
 
 #[allow(clippy::identity_op)]
-fn craft_wm_codes(freq: &mut HashMap<usize, u32>, sigma: usize) -> Vec<PrefixCode> {
+fn craft_wm_codes(lengths: &[(usize, u32)], sigma: usize) -> Vec<PrefixCode> {
     // count size of the alphabet
-    let alph_size = freq.iter().count();
+    let alph_size = lengths.len();
 
-    let mut f = freq
+    let mut f = lengths
         .iter()
-        .map(|(&k, &v)| LenInfo(k, v * 2)) // each fragment is 2 bits
+        .map(|&(k, v)| LenInfo(k, v * 2)) // each fragment is 2 bits
         .collect::<Vec<_>>();
 
-    f.sort_by_key(|x| x.1);
+    // Ties on the code length are broken by symbol, so that the same input
+    // always produces the same codes.
+    f.sort_unstable_by_key(|x| (x.1, x.0));
 
     let mut c = vec![0; alph_size * 4];
     let mut assignments = vec![PrefixCode { content: 0, len: 0 }; sigma + 1];
@@ -125,34 +130,31 @@ where
         }
 
         let sigma = *sequence.iter().max().unwrap();
-        // count symbol frequences
-        let freqs = sequence.iter().fold(HashMap::new(), |mut map, &c| {
-            *map.entry(c.as_()).or_insert(0usize) += 1;
-            map
-        });
+        // Count symbol frequencies with a dense table: symbols are already
+        // used as indices in the code table, so this is O(sigma) space anyway.
+        let mut freqs = vec![0usize; sigma.as_() + 1];
+        for &c in sequence.iter() {
+            freqs[c.as_()] += 1;
+        }
 
-        // println!("entropy: {}", Frequencies::entropy(&freqs));
+        // `Coding::from_sorted` wants frequencies in non-decreasing order.
+        // Ties are broken by symbol to make the code lengths deterministic.
+        let mut symbol_freqs = freqs
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, f)| f != 0)
+            .collect::<Vec<_>>();
+        symbol_freqs.sort_unstable_by_key(|&(symbol, f)| (f, symbol));
+        let (symbols, mut weights): (Vec<usize>, Vec<usize>) = symbol_freqs.into_iter().unzip();
 
-        // println!("freqs: {:?}", &freqs);
+        let coding =
+            Coding::from_sorted(BitsPerFragment(2), symbols.into_boxed_slice(), &mut weights);
+        let lengths = coding
+            .codes()
+            .map(|(&symbol, code)| (symbol, code.len))
+            .collect::<Vec<_>>();
 
-        // let tot_occs = sequence.len();
-        // println!("total occurrences: {}", tot_occs);
-
-        let mut lengths =
-            Coding::from_frequencies_cloned(BitsPerFragment(2), &freqs).code_lengths();
-
-        // println!("lengths: {:?}", &lengths);
-
-        // let mut awpl = 0;
-
-        // for (&k, &v) in lengths.iter() {
-        //     // println!("{} {} {}", &k, &v, freqs[&k]);
-        //     awpl += v as usize * 2 * freqs[&k];
-        // }
-
-        // println!("awpl in bits: {}", awpl as f64 / tot_occs as f64);
-
-        let codes = craft_wm_codes(&mut lengths, sigma.as_());
+        let codes = craft_wm_codes(&lengths, sigma.as_());
 
         // println!("{:?}", codes);
 
@@ -231,6 +233,36 @@ where
             },
             phantom_data: PhantomData,
         }
+    }
+
+    #[inline]
+    fn code_for_symbol(&self, symbol: T) -> Option<&PrefixCode> {
+        let index: usize = symbol.as_();
+        if index.as_() != symbol {
+            return None;
+        }
+        self.codes_encode.get(index).filter(|code| code.len != 0)
+    }
+
+    /// Iterates the positions of `symbol` in ascending order without allocating.
+    ///
+    /// Returns `None` if the symbol is absent, including in an empty tree.
+    /// The cursor computes the symbol's Huffman path once and reuses it for each select.
+    ///
+    /// ```
+    /// use qwt::HQWT512;
+    ///
+    /// let qwt = HQWT512::from(vec![1u8, 0, 1, 2, 1]);
+    /// assert!(qwt.select_cursor(1).unwrap().eq([0, 2, 4]));
+    /// ```
+    pub fn select_cursor(&self, symbol: T) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
+        let code = self.code_for_symbol(symbol)?;
+        if code.len > u32::BITS || code.len % 2 != 0 {
+            return None;
+        }
+
+        let levels = self.qvs.get(..code.len as usize / 2)?;
+        select_cursor_from_path(levels, self.n, |shift| ((code.content >> shift) & 3) as u8)
     }
 
     /// Returns the length of the indexed sequence.
@@ -466,14 +498,12 @@ where
     #[inline(always)]
     #[must_use]
     pub fn rank_prefetch(&self, symbol: T, i: usize) -> Option<usize> {
-        if i > self.n
-            || symbol.as_() >= self.codes_encode.len()
-            || self.codes_encode[symbol.as_()].len == 0
-        {
+        if i > self.n {
             return None;
         }
+        self.code_for_symbol(symbol)?;
 
-        // SAFETY: Check the above guarantees we are not out of bound
+        // SAFETY: The position and symbol were checked above.
         Some(unsafe { self.rank_prefetch_unchecked(symbol, i) })
     }
 
@@ -859,14 +889,12 @@ where
 
     #[inline(always)]
     fn rank(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if i > self.n
-            || symbol.as_() >= self.codes_encode.len()
-            || self.codes_encode[symbol.as_()].len == 0
-        {
+        if i > self.n {
             return None;
         }
+        self.code_for_symbol(symbol)?;
 
-        // SAFETY: Check above guarantees we are not out of bound
+        // SAFETY: The position and symbol were checked above.
         Some(unsafe { self.rank_unchecked(symbol, i) })
     }
 
@@ -949,14 +977,14 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if symbol.as_() >= self.codes_encode.len() || self.codes_encode[symbol.as_()].len == 0 {
+        let code = self.code_for_symbol(symbol)?;
+
+        if self.n_levels > MAX_QUAD_LEVELS {
             return None;
         }
+        let mut path_off = [0usize; MAX_QUAD_LEVELS];
+        let mut rank_path_off = [0usize; MAX_QUAD_LEVELS];
 
-        let mut path_off = Vec::with_capacity(self.n_levels);
-        let mut rank_path_off = Vec::with_capacity(self.n_levels);
-
-        let code = &self.codes_encode[symbol.as_()];
         let mut shift: i64 = code.len as i64 - 2;
         let repr = code.content;
 
@@ -964,14 +992,14 @@ where
 
         let mut level = 0;
         while shift >= 0 {
-            path_off.push(b);
+            path_off[level] = b;
 
             let two_bits = ((repr >> shift as usize) & 3) as u8;
 
             let rank_b = self.qvs[level].rank(two_bits, b)?;
 
             b = rank_b + unsafe { self.qvs[level].occs_smaller_unchecked(two_bits) };
-            rank_path_off.push(rank_b);
+            rank_path_off[level] = rank_b;
 
             level += 1;
             shift -= 2;

@@ -226,6 +226,7 @@ impl<const B_SIZE: usize> RSSupportPlain<B_SIZE> {
 ///
 /// Public for zero-copy / mmap flatten (byte-identical on-disk layout).
 #[derive(Debug, Default, Copy, Clone, Serialize, Deserialize, MemSize, MemDbg, PartialEq)]
+#[mem_size(flat)]
 #[repr(C, align(64))]
 pub struct SuperblockPlain {
     pub counters: [u128; 4],

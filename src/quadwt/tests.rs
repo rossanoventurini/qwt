@@ -33,6 +33,59 @@ fn test_small() {
 }
 
 #[test]
+fn select_cursor_falls_back_to_select_across_long_gaps() {
+    fn check<RS: RSforWT>() {
+        let mut data: Vec<u32> = (0..40_960).map(|i| (i * 37) % 250).collect();
+        let positions = [5, 6, 3_000, 3_001, 9_000, 20_000, 20_257, 40_959];
+        for &p in &positions {
+            data[p] = 250;
+        }
+        let qwt = QWaveletTree::<_, RS>::from(data);
+        assert!(qwt.select_cursor(250).unwrap().eq(positions));
+    }
+    check::<crate::RSQVector256>();
+    check::<RSQVector512>();
+}
+
+#[test]
+fn select_cursor_matches_source_and_scalar_select() {
+    fn check<RS: RSforWT>(len: usize) {
+        let mut data = vec![0u32; len];
+        for (i, symbol) in data.iter_mut().enumerate().step_by(37) {
+            *symbol = if i % 2 == 0 { 7 } else { 65 };
+        }
+        let qwt = QWaveletTree::<_, RS>::from(data.clone());
+        for symbol in [0, 1, 7, 65] {
+            let expected = data.iter().enumerate().filter(|&(_, &v)| v == symbol);
+            let mut cursor = qwt.select_cursor(symbol).unwrap();
+            let count = expected.clone().count();
+            assert_eq!(cursor.len(), count);
+            for (occurrence, (position, _)) in expected.enumerate() {
+                assert_eq!(cursor.next(), Some(position));
+                assert_eq!(cursor.len(), count - occurrence - 1);
+                assert_eq!(qwt.select(symbol, occurrence), Some(position));
+            }
+            assert_eq!(cursor.len(), 0);
+            assert_eq!(cursor.next(), None);
+        }
+        assert!(qwt.select_cursor(66).is_none());
+    }
+    for len in [4_096, 20_001] {
+        check::<crate::RSQVector256>(len);
+        check::<RSQVector512>(len);
+    }
+
+    let empty = QWT256::from(Vec::<u8>::new());
+    assert!(empty.select_cursor(0).is_none());
+    let zeros = QWT256::from(vec![0u8; 257]);
+    assert!(zeros.select_cursor(0).unwrap().eq(0..257));
+
+    let largest = usize::MAX as u128;
+    let wide = QWT256::from(vec![largest, 0, largest]);
+    assert!(wide.select_cursor(largest).unwrap().eq([0, 2]));
+}
+
+#[test]
 fn test_occs_range() {
     let data: [u8; 9] = [1, 0, 1, 0, 3, 4, 5, 3, 7];
     let qwt = QWaveletTree::<_, RSQVector512>::new(&mut data.clone());

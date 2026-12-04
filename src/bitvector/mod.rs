@@ -9,12 +9,13 @@
 use crate::utils::{prefetch_read_NTA, select_in_word};
 use crate::{AccessBin, RankBin, SelectBin};
 use mem_dbg::{MemDbg, MemSize};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub mod narrow;
 pub mod wide;
 
 #[derive(Copy, Clone, Default, Eq, PartialEq, Serialize, Deserialize, MemSize, MemDbg, Debug)]
+#[mem_size(flat)]
 #[repr(C, align(64))]
 struct DataLine {
     words: [u64; 8],
@@ -169,11 +170,40 @@ impl SelectBin for DataLine {
 }
 
 /// Implementation of an immutable bit vector.
-#[derive(Default, Clone, Serialize, Deserialize, MemSize, MemDbg, Eq, PartialEq)]
+#[derive(Default, Clone, Serialize, MemSize, MemDbg, Eq, PartialEq)]
 pub struct BitVector {
     data: Box<[DataLine]>,
     n_bits: usize,
     count_ones: usize,
+}
+
+impl<'de> Deserialize<'de> for BitVector {
+    /// Checks that the length fits in the stored data, so that safe accesses
+    /// to a deserialized `BitVector` cannot read out of bounds.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct BitVectorSerde {
+            data: Box<[DataLine]>,
+            n_bits: usize,
+            count_ones: usize,
+        }
+
+        let BitVectorSerde {
+            data,
+            n_bits,
+            count_ones,
+        } = BitVectorSerde::deserialize(deserializer)?;
+        if n_bits > data.len().saturating_mul(512) || count_ones > n_bits {
+            return Err(serde::de::Error::custom(
+                "BitVector length exceeds its data storage",
+            ));
+        }
+        Ok(Self {
+            data,
+            n_bits,
+            count_ones,
+        })
+    }
 }
 
 impl BitVector {

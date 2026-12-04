@@ -12,6 +12,14 @@ fn test_empty() {
 }
 
 #[test]
+fn unchecked_select_accepts_zero_based_valid_occurrences() {
+    let qv = crate::RSQVector256::new(&[2_u8, 0, 2, 1, 2]);
+    // SAFETY: symbol 2 has three occurrences, so indices 0 and 2 are valid.
+    assert_eq!(unsafe { crate::SelectQuad::select_unchecked(&qv, 2, 0) }, 0);
+    assert_eq!(unsafe { crate::SelectQuad::select_unchecked(&qv, 2, 2) }, 4);
+}
+
+#[test]
 fn test_iterators() {
     let qv: QVector = [0, 1, 2, 3].into_iter().cycle().take(10).collect();
     for (i, v) in qv.iter().enumerate() {
@@ -99,4 +107,24 @@ fn data_line_rank_all_matches_scalar_rank() {
             assert_eq!(all[symbol as usize], data_line.rank(symbol, end).unwrap());
         }
     }
+}
+
+#[test]
+fn deserialize_rejects_length_beyond_data() {
+    #[derive(Serialize)]
+    struct QVectorSerde {
+        data: Box<[DataLine]>,
+        position: usize,
+    }
+
+    let bytes = bincode::serialize(&QVectorSerde {
+        data: Box::new([]),
+        position: 2,
+    })
+    .unwrap();
+    assert!(bincode::deserialize::<QVector>(&bytes).is_err());
+
+    let qv: QVector = [0u8, 1, 2, 3].into_iter().collect();
+    let bytes = bincode::serialize(&qv).unwrap();
+    assert_eq!(bincode::deserialize::<QVector>(&bytes).unwrap(), qv);
 }
