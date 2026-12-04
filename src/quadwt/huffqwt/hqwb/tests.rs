@@ -166,6 +166,22 @@ fn rejects_an_encode_table_that_exceeds_v1_width() {
 }
 
 #[test]
+fn wide_symbol_does_not_alias_symbol_zero() {
+    let mut bytes = Aligned(BYTES_256.0);
+    // The symbol width lives in the header; decode entries use fixed-width indices.
+    bytes.0[7] = 16;
+    let view = HqwtView::<u128>::from_bytes(&bytes.0).unwrap();
+    assert_eq!(view.rank(0, 1), Some(1));
+    assert_eq!(view.rank_prefetch(0, 1), Some(1));
+    assert_eq!(view.select(0, 0), Some(0));
+
+    let absent = 1u128 << usize::BITS;
+    assert_eq!(view.rank(absent, 1), None);
+    assert_eq!(view.rank_prefetch(absent, 1), None);
+    assert_eq!(view.select(absent, 0), None);
+}
+
+#[test]
 fn rejects_invalid_tables_lengths_and_regions() {
     type View<'a> = HqwtView<'a, u8>;
     let bytes = &BYTES_256.0;

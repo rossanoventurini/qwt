@@ -23,6 +23,9 @@ pub type RSQVector256 = OwnedRSQVector<256>;
 pub type RSQVector512 = OwnedRSQVector<512>;
 pub(crate) type OwnedRSQVector<const B: usize> = RSQVector<RSSupportPlain<B>>;
 
+/// Data lines `select_after` scans before falling back to sampled `select`.
+const SELECT_AFTER_MAX_LINES: usize = 4;
+
 /// The generic `S` is the data structure used to provide rank/select
 /// support at the level of blocks.
 #[derive(Clone, PartialEq, Debug, Serialize, MemSize, MemDbg, Deserialize)]
@@ -457,6 +460,52 @@ impl<S: RankDirectory, D: AsRef<[DataLine]>> WTSupport for RSQVector<S, D> {
                 if line_id > 0 { line_id - 1 } else { 0 },
             );
         }
+    }
+
+    /// Scans at most `SELECT_AFTER_MAX_LINES` data lines forward from `prev`,
+    /// then falls back to sampled `select`. This is fast for nearby
+    /// occurrences and bounded for sparse ones.
+    #[inline]
+    fn select_after(&self, symbol: u8, i: usize, prev: usize, prev_i: usize) -> Option<usize> {
+        if symbol > 3 || prev_i >= i || prev >= self.qv.len() {
+            return self.select(symbol, i);
+        }
+
+        let mut advance = i - prev_i;
+        let mut next = prev + 1;
+        let scan_end = ((next >> 8) + SELECT_AFTER_MAX_LINES)
+            .saturating_mul(256)
+            .min(self.qv.len());
+        while next < scan_end {
+            let line_id = next >> 8;
+            let (mut word_0, mut word_1) = self.qv.data.as_ref()[line_id].normalize(symbol);
+            let offset = next & 255;
+            if offset < 128 {
+                word_0 &= u128::MAX << offset;
+            } else {
+                word_0 = 0;
+                word_1 &= u128::MAX << (offset - 128);
+            }
+
+            for (word, base) in [(word_0, 0), (word_1, 128)] {
+                // The next occurrence is the common cursor step: skip popcount.
+                if advance == 1 && word != 0 {
+                    let pos = line_id * 256 + base + word.trailing_zeros() as usize;
+                    return (pos < self.qv.len()).then_some(pos);
+                }
+                let cnt = word.count_ones() as usize;
+                if advance <= cnt {
+                    let pos = line_id * 256
+                        + base
+                        + select_in_word_u128(word, (advance - 1) as u64) as usize;
+                    // Matches in the zero padding of the last line are not occurrences.
+                    return (pos < self.qv.len()).then_some(pos);
+                }
+                advance -= cnt;
+            }
+            next = (line_id + 1) * 256;
+        }
+        self.select(symbol, i)
     }
 }
 
