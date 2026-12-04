@@ -36,7 +36,7 @@ pub use qvector::rs_qvector::RSQVector512;
 pub mod quadwt;
 pub use quadwt::huffqwt::{HqwtView, HuffQWaveletTree};
 pub use quadwt::WTIndexable;
-pub use quadwt::{QWaveletTree, QwtView, QwtbError};
+pub use quadwt::{QWaveletTree, QwtView, QwtbError, SelectCursorSource, SelectCursorState};
 
 pub mod binwt;
 pub use binwt::WaveletTree;

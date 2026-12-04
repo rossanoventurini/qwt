@@ -123,11 +123,16 @@ fn select_cursor_matches_source_and_owned() {
     use crate::{WTSupport, QWT256};
 
     fn check<const B: usize, RS: WTSupport>(
-        view: QwtView<'_, u8, B>,
+        bytes: &[u8],
         owned: QWaveletTree<u8, RS>,
         source: &[u8],
     ) {
+        let view = QwtView::<u8, B>::from_bytes(bytes).unwrap();
         for symbol in 0..=view.sigma {
+            let mut detached = QwtView::<u8, B>::from_bytes(bytes)
+                .unwrap()
+                .select_state::<16>(symbol)
+                .unwrap();
             let mut borrowed = view.select_cursor(symbol).unwrap();
             let mut owned_cursor = owned.select_cursor(symbol).unwrap();
             let positions = source.iter().enumerate().filter(|&(_, &v)| v == symbol);
@@ -137,28 +142,67 @@ fn select_cursor_matches_source_and_owned() {
             for (i, (position, _)) in positions.enumerate() {
                 assert_eq!(borrowed.next(), Some(position));
                 assert_eq!(owned_cursor.next(), Some(position));
+                assert_eq!(detached.next_in(&view), Some(position));
                 assert_eq!(view.select(symbol, i), Some(position));
                 assert_eq!(borrowed.len(), count - i - 1);
             }
             assert_eq!(borrowed.next(), None);
             assert_eq!(owned_cursor.next(), None);
+            assert_eq!(detached.next_in(&view), None);
         }
         assert!(view.select_cursor(view.sigma + 1).is_none());
+
+        let mut detached = view.select_state::<16>(2).unwrap();
+        assert_eq!(detached.next_in(&view), view.select(2, 0));
+        let mut empty_bytes = [0; HEADER];
+        empty_bytes[..8].copy_from_slice(b"QWTB\x01\x00\x00\x01");
+        empty_bytes[6] = u8::from(B == 512);
+        let empty = QwtView::<u8, B>::from_bytes(&empty_bytes).unwrap();
+        assert_eq!(detached.next_in(&empty), None);
+        assert_eq!(detached.next_in(&view), None);
     }
 
     static BYTES_256: Aligned<864> = Aligned(*include_bytes!("plain-256-v1.qwtb"));
     let source: Vec<u8> = (0..4).cycle().take(2048).collect();
-    check(
-        QwtView::<u8>::from_bytes(&BYTES_256.0).unwrap(),
-        QWT256::from(source.clone()),
-        &source,
-    );
+    check::<256, _>(&BYTES_256.0, QWT256::from(source.clone()), &source);
     let source = fixture_input();
-    check(
-        View::from_bytes(&BYTES.0).unwrap(),
-        QWT512::from(source.clone()),
-        &source,
-    );
+    check::<512, _>(&BYTES.0, QWT512::from(source.clone()), &source);
+}
+
+#[test]
+fn detached_select_resumes_across_view_instances() {
+    let (mut first, mut second) = {
+        let view = View::from_bytes(&BYTES.0).unwrap();
+        assert!(view.select_state::<3>(2).is_none());
+        let mut first = view.select_state::<4>(2).unwrap();
+        let mut second = view.select_state::<4>(19).unwrap();
+        assert_eq!(first.next_in(&view), Some(0));
+        assert_eq!(second.next_in(&view), Some(1));
+        (first, second)
+    };
+    let view = View::from_bytes(&BYTES.0).unwrap();
+    assert_eq!(second.next_in(&view), Some(8));
+    assert_eq!(first.next_in(&view), Some(7));
+    assert!(view.select_state::<4>(1).unwrap().is_empty());
+    assert!(view.select_state::<4>(242).is_none());
+    assert!(!second.skip_to(usize::MAX));
+    assert_eq!(second.next_in(&view), None);
+}
+
+#[test]
+fn detached_select_checks_stale_hints() {
+    let original = QWT512::from(vec![1u8, 0, 1, 1]);
+    let mut cursor = original.select_state::<1>(1).unwrap();
+    assert!(cursor.skip_to(1));
+    assert_eq!(cursor.next_in(&original), Some(2));
+    // The old position still holds the digit, but its occurrence index changed.
+    let other = QWT512::from(vec![1u8, 1, 1, 1]);
+    assert_eq!(cursor.next_in(&other), None);
+    assert_eq!(cursor.next_in(&original), None);
+
+    let empty = QWT512::from(Vec::<u8>::new());
+    let mut cursor = original.select_state::<1>(1).unwrap();
+    assert_eq!(cursor.next_in(&empty), None);
 }
 
 #[test]

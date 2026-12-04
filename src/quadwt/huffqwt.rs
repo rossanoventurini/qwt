@@ -15,7 +15,10 @@ use crate::{
     RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, WTSupport, MAX_QUAD_LEVELS,
 };
 
-use super::{prefetch_support::PrefetchSupport, select_cursor_from_path, RSforWT};
+use super::{
+    prefetch_support::PrefetchSupport, select_cursor_from_path, select_cursor_state_from_path,
+    RSforWT, SelectCursorSource, SelectCursorState,
+};
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize, MemDbg, MemSize, Debug)]
 #[mem_size(flat)]
@@ -40,6 +43,15 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
 
 mod hqwb;
 pub use hqwb::HqwtView;
+
+impl<T, RS: WTSupport, const P: bool> SelectCursorSource for HuffQWaveletTree<T, RS, P> {
+    fn select_cursor_next<const N: usize>(
+        &self,
+        state: &mut SelectCursorState<N>,
+    ) -> Option<usize> {
+        state.next(&self.qvs)
+    }
+}
 
 struct LenInfo(usize, u32); //symbol, len
 
@@ -266,13 +278,27 @@ where
     /// assert!(qwt.select_cursor(1).unwrap().eq([0, 2, 4]));
     /// ```
     pub fn select_cursor(&self, symbol: T) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
+        let (levels, digits) = self.select_path(symbol)?;
+        select_cursor_from_path(levels, self.n, digits)
+    }
+
+    /// Creates detachable select state without allocating, with the same symbol
+    /// handling as [`Self::select_cursor`]. Returns `None` if the symbol's
+    /// Huffman path exceeds `N` levels (16 levels cover all stored codes).
+    pub fn select_state<const N: usize>(&self, symbol: T) -> Option<SelectCursorState<N>> {
+        let (levels, digits) = self.select_path(symbol)?;
+        select_cursor_state_from_path(levels, self.n, digits)
+    }
+
+    fn select_path(&self, symbol: T) -> Option<(&[RS], impl Fn(usize) -> u8)> {
         let code = self.code_for_symbol(symbol)?;
         if code.len > u32::BITS || code.len % 2 != 0 {
             return None;
         }
 
         let levels = self.qvs.get(..code.len as usize / 2)?;
-        select_cursor_from_path(levels, self.n, |shift| ((code.content >> shift) & 3) as u8)
+        let content = code.content;
+        Some((levels, move |shift| ((content >> shift) & 3) as u8))
     }
 
     /// Returns the length of the indexed sequence.
