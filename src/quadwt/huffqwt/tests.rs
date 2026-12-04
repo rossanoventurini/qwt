@@ -36,6 +36,55 @@ fn test_small() {
 }
 
 #[test]
+fn wide_symbol_does_not_alias_symbol_zero() {
+    let qwt = HQWT256::from(vec![0u128, 1, 0, 2]);
+    assert_eq!(qwt.rank(0, 1), Some(1));
+    assert_eq!(qwt.rank_prefetch(0, 1), Some(1));
+    assert_eq!(qwt.select(0, 0), Some(0));
+
+    let absent = 1u128 << usize::BITS;
+    assert_eq!(qwt.rank(absent, 1), None);
+    assert_eq!(qwt.rank_prefetch(absent, 1), None);
+    assert_eq!(qwt.select(absent, 0), None);
+}
+
+#[test]
+fn select_cursor_follows_variable_length_codes() {
+    fn check<RS: super::RSforWT>() {
+        let data: Vec<u128> = (0..4_096)
+            .map(|i| if i % 37 == 0 { i / 37 % 7 + 2 } else { 0 })
+            .collect();
+        let tree = HuffQWaveletTree::<_, RS>::from(data.clone());
+        assert!(tree.codes_encode[2..]
+            .iter()
+            .any(|code| code.len > tree.codes_encode[0].len));
+        for symbol in std::iter::once(0).chain(2..=8) {
+            let expected: Vec<_> = data
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &value)| (value == symbol).then_some(i))
+                .collect();
+            let cursor = tree.select_cursor(symbol).unwrap();
+            assert_eq!(cursor.len(), expected.len());
+            assert!(cursor.eq(expected.iter().copied()));
+            assert!((0..expected.len())
+                .map(|i| tree.select(symbol, i).unwrap())
+                .eq(expected));
+        }
+        for absent in [1, 9, usize::MAX as u128 + 1] {
+            assert!(tree.select_cursor(absent).is_none());
+        }
+    }
+    check::<crate::RSQVector256>();
+    check::<RSQVector512>();
+    assert!(HQWT256::from(Vec::<u8>::new()).select_cursor(0).is_none());
+    assert!(HQWT256::from(vec![7u8; 257])
+        .select_cursor(7)
+        .unwrap()
+        .eq(0..257));
+}
+
+#[test]
 fn test_occs_range() {
     let data: [u8; 9] = [1, 0, 1, 0, 3, 4, 5, 3, 7];
     let qwt = HuffQWaveletTree::<_, RSQVector512>::new(&mut data.clone());
@@ -270,6 +319,18 @@ fn test_serialize() {
     let des_qwt = bincode::deserialize::<HuffQWaveletTree<u8, RSQVector512>>(&s).unwrap();
 
     assert_eq!(des_qwt, qwt);
+}
+
+#[test]
+fn test_construction_is_deterministic() {
+    // Many symbols with tied frequencies: before, the order of a HashMap
+    // decided which of them got which code.
+    let sequence = (0u16..300).cycle().take(300 * 16).collect::<Vec<_>>();
+    let expected = bincode::serialize(&HQWT256::from(sequence.clone())).unwrap();
+    for _ in 0..8 {
+        let serialized = bincode::serialize(&HQWT256::from(sequence.clone())).unwrap();
+        assert_eq!(serialized, expected);
+    }
 }
 
 fn gen_seq(n: usize, sigma: usize) -> Vec<u64> {
