@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fmt::Debug,
     marker::PhantomData,
     ops::{Bound, Range, RangeBounds},
@@ -107,21 +106,16 @@ type DecodeTable<T> = Vec<Vec<(u32, T)>>;
 
 pub(super) fn huffman_tables<T>(
     sigma: usize,
-    freqs: &BTreeMap<usize, usize>,
+    symbol_freqs: Vec<(usize, usize)>,
 ) -> Option<(Vec<PrefixCode>, DecodeTable<T>)>
 where
     usize: AsPrimitive<T>,
     T: Copy + 'static,
 {
-    if freqs.is_empty() {
+    if symbol_freqs.is_empty() {
         return Some((Vec::new(), Vec::new()));
     }
-    let lengths = huffman_lengths(
-        freqs
-            .iter()
-            .map(|(&symbol, &count)| (symbol, count))
-            .collect(),
-    );
+    let lengths = huffman_lengths(symbol_freqs);
     let max = lengths.iter().map(|&(_, len)| len).max()?;
     if max > u32::BITS / 2 {
         return None;

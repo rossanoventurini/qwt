@@ -33,7 +33,7 @@ fn parity<const B: usize>(huffman: bool, symbols: Vec<u32>, capacity: usize) {
     let staged_output = root.path().join("file-index");
     std::fs::write(&staged, &source).unwrap();
     let options = MappedBuildOptions {
-        max_scratch_bytes: symbols.len() as u64 * 12,
+        max_scratch_bytes: symbols.len() as u64 * if huffman { 8 } else { 12 },
         ..options
     };
     let rows = symbols.len() as u64;
@@ -92,7 +92,7 @@ fn direct_files_match_v1_encoders_and_views() {
         parity::<512>(huffman, vec![19; 8193], 4096);
     }
     parity::<256>(false, vec![u32::MAX, 0, 1, u32::MAX], 4096);
-    parity::<512>(true, vec![65_534, 7, 65_534], 4096);
+    parity::<512>(true, (65_519..=65_534).cycle().take(8192).collect(), 4096);
 }
 
 #[test]
@@ -244,20 +244,20 @@ fn staged_source_counts_once_and_remains_live_across_partitions() {
     };
 
     // Five equally frequent symbols produce two levels, with two symbols
-    // continuing. The source is 20,000 bytes; a first spool alone would
-    // exceed the 28,000-byte cap if counted in addition to the source.
+    // continuing. The source is 20,000 bytes and the partition adds 2,000
+    // one-byte records.
     let symbols: Vec<_> = (0..5).cycle().take(5000).collect();
     let bytes = input(&symbols);
     std::fs::write(&source, &bytes).unwrap();
-    for cap in [19_999, 27_999] {
+    for cap in [19_999, 21_999] {
         let err = write_hqwb_from_file::<512>(&source, 5000, &output, options(cap)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(std::fs::read(&source).unwrap(), bytes);
         assert_eq!(root.path().read_dir().unwrap().count(), 1);
         assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
     }
-    let stats = write_hqwb_from_file::<512>(&source, 5000, &output, options(28_000)).unwrap();
-    assert_eq!(stats.peak_scratch_bytes, 28_000);
+    let stats = write_hqwb_from_file::<512>(&source, 5000, &output, options(22_000)).unwrap();
+    assert_eq!(stats.peak_scratch_bytes, 22_000);
     let expected = HuffQWaveletTree::<u32, OwnedRSQVector<512>>::from(symbols)
         .to_hqwb_bytes()
         .unwrap();
@@ -269,14 +269,48 @@ fn staged_source_counts_once_and_remains_live_across_partitions() {
     let bytes = input(&[0, 16]);
     std::fs::write(&source, &bytes).unwrap();
     let plain = root.path().join("plain");
-    let err = write_qwtb_from_file::<256>(&source, 2, &plain, options(23)).unwrap_err();
+    let err = write_qwtb_from_file::<256>(&source, 2, &plain, options(11)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     assert_eq!(root.path().read_dir().unwrap().count(), 2);
     assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
-    let stats = write_qwtb_from_file::<256>(&source, 2, &plain, options(24)).unwrap();
-    assert_eq!(stats.peak_scratch_bytes, 24);
+    let stats = write_qwtb_from_file::<256>(&source, 2, &plain, options(12)).unwrap();
+    assert_eq!(stats.peak_scratch_bytes, 12);
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
     assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn staged_partitions_charge_their_record_width() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let output = root.path().join("index");
+    let rows = 513;
+    for (max, bytes_per_row) in [(255, 6), (256, 8), (65_536, 10), (16_777_216, 12)] {
+        let symbols: Vec<_> = [max, 1].into_iter().cycle().take(rows as usize).collect();
+        let bytes = input(&symbols);
+        std::fs::write(&source, &bytes).unwrap();
+        let options = |max_scratch_bytes| MappedBuildOptions {
+            scratch_dir: scratch.path(),
+            io_buffer_bytes: 55, // Five bytes per buffer, splitting multibyte records.
+            max_scratch_bytes,
+        };
+        let cap = rows * bytes_per_row;
+        let err =
+            write_qwtb_from_file::<256>(&source, rows, &output, options(cap - 1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(root.path().read_dir().unwrap().count(), 1);
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+        let stats = write_qwtb_from_file::<256>(&source, rows, &output, options(cap)).unwrap();
+        assert_eq!(stats.peak_scratch_bytes, cap);
+        let expected = QWaveletTree::<u32, OwnedRSQVector<256>>::from(symbols)
+            .to_qwtb_bytes()
+            .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), expected);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+        std::fs::remove_file(&output).unwrap();
+    }
 }
 
 #[test]
@@ -308,6 +342,106 @@ fn staged_source_rejects_wrong_length_and_preserves_existing_output() {
     assert_eq!(std::fs::read(&source).unwrap(), partial);
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
     assert_eq!(root.path().read_dir().unwrap().count(), 2);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn alphabet_bounded_hqwb_matches_owned_and_rejects_bad_bounds() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let output = root.path().join("index");
+    let options = MappedBuildOptions {
+        scratch_dir: scratch.path(),
+        io_buffer_bytes: 4096,
+        max_scratch_bytes: 8 * u16::MAX as u64,
+    };
+    for (symbols, bound) in [
+        (vec![], 0),
+        (vec![8, 1, 5, 1, 4, 0, 8, 0, 9], 10),
+        ((0..65_535).rev().collect(), 65_535),
+    ] {
+        let bytes = input(&symbols);
+        std::fs::write(&source, &bytes).unwrap();
+        let build = |bound| {
+            write_hqwb_from_file_with_alphabet::<512>(
+                &source,
+                symbols.len() as u64,
+                &output,
+                options,
+                bound,
+            )
+        };
+        assert_eq!(
+            build(65_536).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        if bound != 0 {
+            for bad in [0, bound - 1] {
+                assert_eq!(build(bad).unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(std::fs::read(&source).unwrap(), bytes);
+                assert_eq!(root.path().read_dir().unwrap().count(), 1);
+                assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+            }
+        }
+        let stats = build(bound).unwrap();
+        let expected = HuffQWaveletTree::<u32, OwnedRSQVector<512>>::from(symbols)
+            .to_hqwb_bytes()
+            .unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), expected);
+        assert_eq!(stats.output_bytes, expected.len() as u64);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+        std::fs::remove_file(&output).unwrap();
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn staged_hqwb_fits_small_budget_and_cleans_up_at_scratch_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let output = root.path().join("index");
+    let alphabet = 64;
+    // Equal weights over 4^3 symbols keep every row through two partitions.
+    let symbols: Vec<_> = (0..alphabet as u32).cycle().take(8192).collect();
+    let rows = symbols.len() as u64;
+    let bytes = input(&symbols);
+    std::fs::write(&source, &bytes).unwrap();
+    let workspace = hqwb_workspace_bytes(alphabet).unwrap();
+    let io_buffer_bytes = (1024usize * 1024).checked_sub(workspace).unwrap();
+    assert!(io_buffer_bytes > 0);
+    let build = |max_scratch_bytes| {
+        write_hqwb_from_file_with_alphabet::<256>(
+            &source,
+            rows,
+            &output,
+            MappedBuildOptions {
+                scratch_dir: scratch.path(),
+                io_buffer_bytes,
+                max_scratch_bytes,
+            },
+            alphabet,
+        )
+    };
+    let cap = 6 * rows;
+    assert_eq!(
+        build(cap - 1).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+    assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+
+    let stats = build(cap).unwrap();
+    assert_eq!(stats.peak_scratch_bytes, cap);
+    let expected = HuffQWaveletTree::<u32, OwnedRSQVector<256>>::from(symbols)
+        .to_hqwb_bytes()
+        .unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), expected);
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
 }
 
 struct FailingReader;
@@ -357,7 +491,7 @@ fn hqwb_mixed_ties_match_owned_and_read_legacy() {
             max_scratch_bytes,
         };
         let rows = symbols.len() as u64;
-        let cap = 1472;
+        let cap = 890;
         let err = write_hqwb_from_file::<B>(&source, rows, &output, options(cap - 1)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(root.path().read_dir().unwrap().count(), 1);

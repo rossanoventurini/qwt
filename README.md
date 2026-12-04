@@ -328,15 +328,22 @@ deterministic Huffman ordering as the owned encoder; readers also accept older
 v1 files written with a different tie order. The scratch
 cap counts logical bytes, including pending buffered writes: a file-backed
 build counts the original source once throughout, in addition to up to two
-private partition generations. Twelve bytes per row suffice for file input;
-eight suffice for streaming input (the caller's stream is excluded). The cap
+private partition generations. Each file-backed partition uses the fewest
+whole bytes needed for the largest input symbol (one to four). Eight bytes
+per row suffice for HQWB and for QWTB with symbols at most 65,535; QWTB with
+wider symbols can need ten or twelve. Eight bytes per row suffice for
+streaming input (the caller's stream is excluded). The cap
 excludes allocated-block overhead and both staged and published output. The
 destination filesystem must accommodate the index independently.
 
 `io_buffer_bytes` limits builder-owned I/O buffer capacity, not total process
 memory. For HQWB, reserve another 16 MiB for non-I/O workspace on 64-bit
 builds with the audited collection and dependency versions; see `write_hqwb`
-for assumptions. Neither figure accounts for caller buffers or OS page cache.
+for assumptions. If the caller already knows an exclusive upper bound on
+staged symbol IDs, use `hqwb_workspace_bytes` to reserve non-I/O workspace
+before calling `write_hqwb_from_file_with_alphabet`. For a dense zero-based
+alphabet, pass its cardinality. Neither figure accounts for caller buffers
+or OS page cache.
 The writer drops scratch files on success and
 error, syncs the completed index before installing it without overwriting an
 existing destination, and does not sync the destination's parent directory.

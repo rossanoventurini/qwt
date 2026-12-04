@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -59,7 +59,7 @@ pub fn write_qwtb<const B: usize>(
     output: impl AsRef<Path>,
     options: MappedBuildOptions<'_>,
 ) -> io::Result<()> {
-    build::<B, _>(Source::Stream(input), output.as_ref(), options, false).map(|_| ())
+    build::<B, _>(Source::Stream(input), output.as_ref(), options, false, None).map(|_| ())
 }
 
 /// Build a Huffman HQWB v1 file from a stream of little-endian `u32` symbols.
@@ -85,7 +85,7 @@ pub fn write_hqwb<const B: usize>(
     output: impl AsRef<Path>,
     options: MappedBuildOptions<'_>,
 ) -> io::Result<()> {
-    build::<B, _>(Source::Stream(input), output.as_ref(), options, true).map(|_| ())
+    build::<B, _>(Source::Stream(input), output.as_ref(), options, true, None).map(|_| ())
 }
 
 /// Logical storage measured during a successful file-backed build.
@@ -102,8 +102,9 @@ pub struct MappedBuildStats {
 /// The source must be a regular file containing exactly `expected_rows` symbols
 /// and must remain unchanged throughout the build. The builder opens it read-only
 /// and counts its logical length once, even after it stops reading the file.
-/// A length mismatch is `InvalidData`. Otherwise uses the limits and
-/// installation rules of [`write_qwtb`].
+/// Private partitions store symbols in the fewest whole bytes that fit the
+/// largest symbol in the source. A length mismatch is `InvalidData`.
+/// Otherwise uses the limits and installation rules of [`write_qwtb`].
 pub fn write_qwtb_from_file<const B: usize>(
     source: impl AsRef<Path>,
     expected_rows: u64,
@@ -115,6 +116,7 @@ pub fn write_qwtb_from_file<const B: usize>(
         output.as_ref(),
         options,
         false,
+        None,
     )
 }
 
@@ -131,6 +133,57 @@ pub fn write_hqwb_from_file<const B: usize>(
         output.as_ref(),
         options,
         true,
+        None,
+    )
+}
+
+/// Returns an HQWB non-I/O workspace allowance for symbol IDs below `alphabet_bound`.
+///
+/// This allocation-capacity bound applies to [`write_hqwb_from_file_with_alphabet`]
+/// on 64-bit targets with Rust 1.98 and `minimum_redundancy` 0.3.4. It excludes
+/// I/O buffers, caller state, paths, allocator overhead, and OS caches; it is not
+/// an RSS or thread-stack limit. Returns `None` on other pointer widths or for
+/// bounds above 65,535.
+/// A bound of zero admits only empty input.
+///
+/// The allowance is 8 KiB of fixed state plus 128 bytes per possible symbol.
+/// Counting uses an 8-byte frequency and up to a 16-byte pair per symbol. The
+/// subsequent phases release frequencies before coding. Allow up to 96 bytes
+/// per symbol for the working pairs, split vectors, the dependency's internal
+/// node counts, code lengths and assignment arrays, including vector growth.
+/// Emitting the header uses 8 bytes per symbol for encode codes, up to 24 for
+/// decode buckets including growth, and 20 for the encoded tables. The fixed
+/// allowance includes directory bytes, minimum bucket capacities and writer state.
+pub fn hqwb_workspace_bytes(alphabet_bound: usize) -> Option<usize> {
+    (cfg!(target_pointer_width = "64") && alphabet_bound <= u16::MAX as usize)
+        .then(|| 8 * 1024 + 128 * alphabet_bound)
+}
+
+/// Build HQWB from a staged file with a caller-declared exclusive symbol ID bound.
+///
+/// Reserve [`hqwb_workspace_bytes`] separately from the I/O buffer allowance.
+/// The writer rejects an unsupported bound with `InvalidInput` and a source
+/// symbol at or above the bound with `InvalidData` before using it as a frequency
+/// index. IDs need not be contiguous. See [`write_hqwb_from_file`] for other rules.
+pub fn write_hqwb_from_file_with_alphabet<const B: usize>(
+    source: impl AsRef<Path>,
+    expected_rows: u64,
+    output: impl AsRef<Path>,
+    options: MappedBuildOptions<'_>,
+    alphabet_bound: usize,
+) -> io::Result<MappedBuildStats> {
+    if hqwb_workspace_bytes(alphabet_bound).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported HQWB alphabet bound",
+        ));
+    }
+    build::<B, io::Empty>(
+        Source::File(source.as_ref(), expected_rows),
+        output.as_ref(),
+        options,
+        true,
+        Some(alphabet_bound),
     )
 }
 
@@ -147,7 +200,7 @@ fn format_error(error: QwtbError) -> io::Error {
     io::Error::new(kind, error)
 }
 
-fn read_symbol(input: &mut (impl Read + ?Sized)) -> io::Result<Option<u32>> {
+fn read_symbol(input: &mut (impl Read + ?Sized), width: usize) -> io::Result<Option<u32>> {
     let mut bytes = [0; 4];
     loop {
         match input.read(&mut bytes[..1]) {
@@ -157,17 +210,19 @@ fn read_symbol(input: &mut (impl Read + ?Sized)) -> io::Result<Option<u32>> {
             Err(e) => return Err(e),
         }
     }
-    input.read_exact(&mut bytes[1..])?;
+    input.read_exact(&mut bytes[1..width])?;
     Ok(Some(u32::from_le_bytes(bytes)))
 }
 
-fn push_symbol(file: &mut impl Write, symbol: u32, live: &mut u64, cap: u64) -> io::Result<()> {
-    let end = live.checked_add(4).ok_or_else(scratch_full)?;
+fn push_symbol(file: &mut impl Write, bytes: &[u8], live: &mut u64, cap: u64) -> io::Result<()> {
+    let end = live
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(scratch_full)?;
     if end > cap {
         return Err(scratch_full());
     }
     *live = end;
-    file.write_all(&symbol.to_le_bytes())
+    file.write_all(bytes)
 }
 
 fn scratch_full() -> io::Error {
@@ -192,21 +247,29 @@ struct ScratchSymbols<'a> {
     files: std::slice::IterMut<'a, File>,
     reader: Option<BufReader<&'a mut File>>,
     capacity: usize,
+    width: usize,
 }
 
 impl<'a> ScratchSymbols<'a> {
-    fn new(files: &'a mut [File], capacity: usize) -> Self {
+    fn new(files: &'a mut [File], capacity: usize, width: usize) -> Self {
         Self {
             files: files.iter_mut(),
             reader: None,
             capacity,
+            width,
         }
     }
 
     fn next_symbol(&mut self) -> io::Result<Option<u32>> {
         loop {
             if let Some(reader) = &mut self.reader {
-                if let Some(symbol) = read_symbol(reader)? {
+                if let Some(record) = reader.buffer().get(..self.width) {
+                    let mut bytes = [0; 4];
+                    bytes[..self.width].copy_from_slice(record);
+                    reader.consume(self.width);
+                    return Ok(Some(u32::from_le_bytes(bytes)));
+                }
+                if let Some(symbol) = read_symbol(reader, self.width)? {
                     return Ok(Some(symbol));
                 }
             }
@@ -227,6 +290,7 @@ fn build<const B: usize, R: Read>(
     output: &Path,
     options: MappedBuildOptions<'_>,
     huffman: bool,
+    alphabet_bound: Option<usize>,
 ) -> io::Result<MappedBuildStats> {
     if !matches!(B, 256 | 512) {
         return Err(format_error(QwtbError::Unsupported));
@@ -236,29 +300,47 @@ fn build<const B: usize, R: Read>(
     let mut sigma = 0;
     let mut n = 0;
     let mut freqs = BTreeMap::new();
+    let mut dense_freqs = Vec::new();
     let mut scan = |input: &mut dyn Read,
                     visit: &mut dyn FnMut(usize, u32) -> io::Result<()>|
      -> io::Result<()> {
-        while let Some(symbol) = read_symbol(input)? {
+        while let Some(symbol) = read_symbol(input, 4)? {
             n += 1;
             sigma = sigma.max(symbol);
             if n >= MAX_LEVEL_LEN || (huffman && symbol >= u16::MAX.into()) {
                 return Err(format_error(QwtbError::Invalid));
             }
             visit(n, symbol)?;
-            if huffman {
+            if let Some(bound) = alphabet_bound {
+                if symbol as usize >= bound {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "symbol exceeds HQWB alphabet bound",
+                    ));
+                }
+                if dense_freqs.is_empty() {
+                    dense_freqs = vec![0usize; bound];
+                }
+                dense_freqs[symbol as usize] += 1;
+            } else if huffman {
                 *freqs.entry(symbol as usize).or_insert(0) += 1;
             }
         }
         Ok(())
     };
+    let staged = matches!(&source, Source::File(..));
     let (first_file, source_bytes, mut peak) = match source {
         Source::Stream(input) => {
             let mut input = BufReader::with_capacity(capacity, input);
             let mut spool = BufWriter::with_capacity(capacity, tempfile_in(options.scratch_dir)?);
             let mut live = 0;
             scan(&mut input, &mut |_, symbol| {
-                push_symbol(&mut spool, symbol, &mut live, options.max_scratch_bytes)
+                push_symbol(
+                    &mut spool,
+                    &symbol.to_le_bytes(),
+                    &mut live,
+                    options.max_scratch_bytes,
+                )
             })?;
             (finish(spool)?, 0, live)
         }
@@ -295,11 +377,30 @@ fn build<const B: usize, R: Read>(
             (file, bytes, bytes)
         }
     };
+    // The public source stays u32; only private staged partitions use narrower records.
+    let partition_width = if staged {
+        (u32::BITS - sigma.leading_zeros()).div_ceil(8).max(1) as usize
+    } else {
+        4
+    };
     let mut files = vec![first_file];
     let mut current_rows = n;
 
     let (levels, header, stride, codes) = if huffman {
-        let (codes, decode) = huffman_tables(sigma as usize, &freqs)
+        let pairs = if alphabet_bound.is_some() {
+            let mut pairs =
+                Vec::with_capacity(dense_freqs.iter().filter(|&&count| count != 0).count());
+            pairs.extend(
+                dense_freqs
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(_, count)| count != 0),
+            );
+            pairs
+        } else {
+            freqs.into_iter().collect()
+        };
+        let (codes, decode) = huffman_tables(sigma as usize, pairs)
             .ok_or_else(|| format_error(QwtbError::Invalid))?;
         let levels = decode.len().saturating_sub(1) / 2;
         (
@@ -321,7 +422,6 @@ fn build<const B: usize, R: Read>(
             Vec::new(),
         )
     };
-    drop(freqs);
     let mut header = header.map_err(format_error)?;
     let dir = output
         .parent()
@@ -349,8 +449,9 @@ fn build<const B: usize, R: Read>(
                 Err(format_error(QwtbError::Invalid))
             }
         };
+        let current_width = if depth == 0 { 4 } else { partition_width };
         let mut counts = [0usize; 4];
-        let mut reader = ScratchSymbols::new(&mut files, capacity);
+        let mut reader = ScratchSymbols::new(&mut files, capacity, current_width);
         for _ in 0..current_rows {
             let symbol = reader.next_symbol()?.ok_or_else(row_mismatch)?;
             counts[classify(symbol)?.0] += 1;
@@ -406,11 +507,11 @@ fn build<const B: usize, R: Read>(
         let current_bytes = if depth == 0 {
             len as u64 * 4
         } else {
-            source_bytes + len as u64 * 4
+            source_bytes + len as u64 * current_width as u64
         };
         let mut live = current_bytes;
         let mut line = DataLine::default();
-        let mut reader = ScratchSymbols::new(&mut files, capacity);
+        let mut reader = ScratchSymbols::new(&mut files, capacity, current_width);
         let (data, rank) = payload.split_at_mut(1);
         rank_payloads::<B, io::Error>(
             len,
@@ -421,7 +522,7 @@ fn build<const B: usize, R: Read>(
                 if keep {
                     push_symbol(
                         &mut next[digit],
-                        symbol,
+                        &symbol.to_le_bytes()[..partition_width],
                         &mut live,
                         options.max_scratch_bytes,
                     )?;
@@ -449,7 +550,7 @@ fn build<const B: usize, R: Read>(
             return Err(row_mismatch());
         }
         peak = peak.max(live);
-        current_rows = ((live - current_bytes) / 4) as usize;
+        current_rows = ((live - current_bytes) / partition_width as u64) as usize;
         for writer in &mut payload {
             writer.flush()?;
         }
