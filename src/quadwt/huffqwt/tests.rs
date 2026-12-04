@@ -49,6 +49,42 @@ fn wide_symbol_does_not_alias_symbol_zero() {
 }
 
 #[test]
+fn select_cursor_follows_variable_length_codes() {
+    fn check<RS: super::RSforWT>() {
+        let data: Vec<u128> = (0..4_096)
+            .map(|i| if i % 37 == 0 { i / 37 % 7 + 2 } else { 0 })
+            .collect();
+        let tree = HuffQWaveletTree::<_, RS>::from(data.clone());
+        assert!(tree.codes_encode[2..]
+            .iter()
+            .any(|code| code.len > tree.codes_encode[0].len));
+        for symbol in std::iter::once(0).chain(2..=8) {
+            let expected: Vec<_> = data
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &value)| (value == symbol).then_some(i))
+                .collect();
+            let cursor = tree.select_cursor(symbol).unwrap();
+            assert_eq!(cursor.len(), expected.len());
+            assert!(cursor.eq(expected.iter().copied()));
+            assert!((0..expected.len())
+                .map(|i| tree.select(symbol, i).unwrap())
+                .eq(expected));
+        }
+        for absent in [1, 9, usize::MAX as u128 + 1] {
+            assert!(tree.select_cursor(absent).is_none());
+        }
+    }
+    check::<crate::RSQVector256>();
+    check::<RSQVector512>();
+    assert!(HQWT256::from(Vec::<u8>::new()).select_cursor(0).is_none());
+    assert!(HQWT256::from(vec![7u8; 257])
+        .select_cursor(7)
+        .unwrap()
+        .eq(0..257));
+}
+
+#[test]
 fn test_occs_range() {
     let data: [u8; 9] = [1, 0, 1, 0, 3, 4, 5, 3, 7];
     let qwt = HuffQWaveletTree::<_, RSQVector512>::new(&mut data.clone());

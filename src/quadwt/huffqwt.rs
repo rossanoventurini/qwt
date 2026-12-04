@@ -15,7 +15,7 @@ use crate::{
     RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, MAX_QUAD_LEVELS,
 };
 
-use super::{prefetch_support::PrefetchSupport, RSforWT};
+use super::{prefetch_support::PrefetchSupport, select_cursor_from_path, RSforWT};
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize, MemDbg, MemSize, Debug)]
 #[mem_size(flat)]
@@ -242,6 +242,27 @@ where
             return None;
         }
         self.codes_encode.get(index).filter(|code| code.len != 0)
+    }
+
+    /// Iterates the positions of `symbol` in ascending order without allocating.
+    ///
+    /// Returns `None` if the symbol is absent, including in an empty tree.
+    /// The cursor computes the symbol's Huffman path once and reuses it for each select.
+    ///
+    /// ```
+    /// use qwt::HQWT512;
+    ///
+    /// let qwt = HQWT512::from(vec![1u8, 0, 1, 2, 1]);
+    /// assert!(qwt.select_cursor(1).unwrap().eq([0, 2, 4]));
+    /// ```
+    pub fn select_cursor(&self, symbol: T) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
+        let code = self.code_for_symbol(symbol)?;
+        if code.len > u32::BITS || code.len % 2 != 0 {
+            return None;
+        }
+
+        let levels = self.qvs.get(..code.len as usize / 2)?;
+        select_cursor_from_path(levels, self.n, |shift| ((code.content >> shift) & 3) as u8)
     }
 
     /// Returns the length of the indexed sequence.
