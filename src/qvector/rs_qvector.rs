@@ -1,6 +1,6 @@
 //! This module provides support for `rank` and `select` queries on a quad vector.
 
-use super::{QVector, QVectorIterator};
+use super::{DataLine, QVector, QVectorIterator};
 
 use crate::utils::{prefetch_read_NTA, select_in_word_u128};
 
@@ -15,7 +15,8 @@ use crate::{AccessQuad, RankQuad, SelectQuad, WTSupport};
 
 /// Alternative representations to support Rank/Select queries at the level of blocks
 mod rs_support_plain;
-use crate::qvector::rs_qvector::rs_support_plain::RSSupportPlain;
+use rs_support_plain::RSSupportPlain;
+pub(crate) use rs_support_plain::SuperblockPlain;
 
 /// Possible specializations which provide different space/time trade-offs.
 pub type RSQVector256 = RSQVector<RSSupportPlain<256>>;
@@ -26,11 +27,22 @@ const SELECT_AFTER_MAX_LINES: usize = 4;
 
 /// The generic `S` is the data structure used to provide rank/select
 /// support at the level of blocks.
-#[derive(Default, Clone, PartialEq, Debug, Serialize, MemSize, MemDbg, Deserialize)]
-pub struct RSQVector<S> {
-    qv: QVector,
+#[derive(Clone, PartialEq, Debug, Serialize, MemSize, MemDbg, Deserialize)]
+#[serde(bound(deserialize = "QVector<D>: Deserialize<'de>, S: Deserialize<'de>"))]
+pub struct RSQVector<S, D = Box<[DataLine]>> {
+    qv: QVector<D>,
     rs_support: S,
     n_occs_smaller: [usize; 5], // for each symbol c, store the number of occurrences of in qv of symbols smaller than c. We store 5 (instead of 4) counters so we can use them to compute also the number of occurrences of each symbol without branches.
+}
+
+impl<S: Default> Default for RSQVector<S> {
+    fn default() -> Self {
+        Self {
+            qv: QVector::default(),
+            rs_support: S::default(),
+            n_occs_smaller: [0; 5],
+        }
+    }
 }
 
 impl<S> RSQVector<S> {
@@ -118,7 +130,9 @@ impl<S: RSSupport> RSQVector<S> {
         let qv: QVector = v.iter().copied().collect();
         Self::from(qv)
     }
+}
 
+impl<S: RankDirectory, D: AsRef<[DataLine]>> RSQVector<S, D> {
     #[inline]
     fn select_intra_block(&self, symbol: u8, i: usize, pos: usize) -> usize {
         let line_id = pos >> 8;
@@ -127,8 +141,13 @@ impl<S: RSSupport> RSQVector<S> {
 
         for j in 0..if S::BLOCK_SIZE == 256 { 1 } else { 2 } {
             // May need two iterations for blocks of size 512
-            let (word_0, word_1) =
-                unsafe { self.qv.data.get_unchecked(line_id + j).normalize(symbol) };
+            let (word_0, word_1) = unsafe {
+                self.qv
+                    .data
+                    .as_ref()
+                    .get_unchecked(line_id + j)
+                    .normalize(symbol)
+            };
 
             let cnt_0 = word_0.count_ones() as usize;
             if cnt_0 > i {
@@ -166,7 +185,7 @@ impl<S: RSSupport> RSQVector<S> {
             let data_line_id = i >> 8;
             let offset = i & 255;
 
-            let rank = if let Some(d) = self.qv.data.get(data_line_id) {
+            let rank = if let Some(d) = self.qv.data.as_ref().get(data_line_id) {
                 unsafe { d.rank_unchecked(symbol, offset) }
             } else {
                 0
@@ -193,7 +212,7 @@ impl<S: RSSupport> RSQVector<S> {
                 256
             };
 
-            let mut rank = if let Some(d) = self.qv.data.get(block_id * 2) {
+            let mut rank = if let Some(d) = self.qv.data.as_ref().get(block_id * 2) {
                 unsafe { d.rank_unchecked(symbol, offset_in_first_block) }
             } else {
                 0
@@ -207,7 +226,7 @@ impl<S: RSSupport> RSQVector<S> {
             // };
 
             if offset_in_block > 256 {
-                rank += if let Some(d) = self.qv.data.get(block_id * 2 + 1) {
+                rank += if let Some(d) = self.qv.data.as_ref().get(block_id * 2 + 1) {
                     unsafe { d.rank_unchecked(symbol, offset_in_block - 256) }
                 } else {
                     0
@@ -238,7 +257,7 @@ impl<S: RSSupport> RSQVector<S> {
     }
 }
 
-impl<S> AccessQuad for RSQVector<S> {
+impl<S, D: AsRef<[DataLine]>> AccessQuad for RSQVector<S, D> {
     /// Accesses the `i`-th value in the quad vector.
     /// The caller must guarantee that the position `i` is valid.
     ///
@@ -278,7 +297,7 @@ impl<S> AccessQuad for RSQVector<S> {
     }
 }
 
-impl<S: RSSupport> RankQuad for RSQVector<S> {
+impl<S: RankDirectory, D: AsRef<[DataLine]>> RankQuad for RSQVector<S, D> {
     /// Returns rank of `symbol` up to position `i` **excluded**.
     /// Returns `None` if `i` is out of bounds or `symbol` is not in [0..3].
     ///
@@ -315,7 +334,7 @@ impl<S: RSSupport> RankQuad for RSQVector<S> {
     }
 }
 
-impl<S: RSSupport> SelectQuad for RSQVector<S> {
+impl<S: RankDirectory, D: AsRef<[DataLine]>> SelectQuad for RSQVector<S, D> {
     /// Returns the position of the `i+1`th occurrence of `symbol`, meaning
     /// the position `pos` such that `rank(symbol, pos) = i`
     /// Returns `None` if i is not valid, i.e., if i is larger than
@@ -366,7 +385,7 @@ impl<S: RSSupport> SelectQuad for RSQVector<S> {
     }
 }
 
-impl<S: RSSupport> WTSupport for RSQVector<S> {
+impl<S: RankDirectory, D: AsRef<[DataLine]>> WTSupport for RSQVector<S, D> {
     /// Returns the number of occurrences of `symbol` in the indexed sequence,
     /// `None` if `symbol` is not in [0..3].  
     #[inline(always)]
@@ -433,9 +452,12 @@ impl<S: RSSupport> WTSupport for RSQVector<S> {
     fn prefetch_data(&self, pos: usize) {
         let line_id = pos >> 8;
 
-        prefetch_read_NTA(&self.qv.data, line_id);
+        prefetch_read_NTA(self.qv.data.as_ref(), line_id);
         if S::BLOCK_SIZE == 512 {
-            prefetch_read_NTA(&self.qv.data, if line_id > 0 { line_id - 1 } else { 0 });
+            prefetch_read_NTA(
+                self.qv.data.as_ref(),
+                if line_id > 0 { line_id - 1 } else { 0 },
+            );
         }
     }
 
@@ -455,7 +477,7 @@ impl<S: RSSupport> WTSupport for RSQVector<S> {
             .min(self.qv.len());
         while next < scan_end {
             let line_id = next >> 8;
-            let (mut word_0, mut word_1) = self.qv.data[line_id].normalize(symbol);
+            let (mut word_0, mut word_1) = self.qv.data.as_ref()[line_id].normalize(symbol);
             let offset = next & 255;
             if offset < 128 {
                 word_0 &= u128::MAX << offset;
@@ -529,6 +551,68 @@ pub trait RSSupport {
     fn select_block(&self, symbol: u8, i: usize) -> (usize, usize);
 
     fn prefetch(&self, pos: usize);
+}
+
+/// Query-only directory interface; owned directory types implement this via `RSSupport`.
+#[doc(hidden)]
+pub trait RankDirectory {
+    const BLOCK_SIZE: usize;
+    /// # Safety
+    /// The symbol must be in 0..4 and the position must be at most the indexed length.
+    unsafe fn rank_block(&self, symbol: u8, i: usize) -> usize;
+    fn select_block(&self, symbol: u8, i: usize) -> (usize, usize);
+    fn prefetch(&self, pos: usize);
+}
+
+impl<S: RSSupport> RankDirectory for S {
+    const BLOCK_SIZE: usize = S::BLOCK_SIZE;
+    unsafe fn rank_block(&self, symbol: u8, i: usize) -> usize {
+        RSSupport::rank_block(self, symbol, i)
+    }
+    fn select_block(&self, symbol: u8, i: usize) -> (usize, usize) {
+        RSSupport::select_block(self, symbol, i)
+    }
+    fn prefetch(&self, pos: usize) {
+        RSSupport::prefetch(self, pos)
+    }
+}
+
+type SliceDirectory<'a, const B: usize> = RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]>;
+
+#[doc(hidden)]
+pub type SliceRSQVector<'a, const B: usize> = RSQVector<SliceDirectory<'a, B>, &'a [DataLine]>;
+
+impl<'a, const B: usize> SliceRSQVector<'a, B> {
+    #[cfg(test)]
+    pub(crate) fn payload_addresses(&self) -> [*const u8; 6] {
+        let (superblocks, samples) = self.rs_support.payloads();
+        std::array::from_fn(|i| match i {
+            0 => self.qv.data.as_ptr().cast(),
+            1 => superblocks.as_ptr().cast(),
+            _ => samples[i - 2].as_ptr().cast(),
+        })
+    }
+
+    pub(crate) fn from_slices(
+        n: usize,
+        data: &'a [DataLine],
+        superblocks: &'a [SuperblockPlain],
+        samples: [&'a [u32]; 4],
+        n_occs_smaller: [usize; 5],
+    ) -> Option<Self> {
+        if data.len() != n.div_ceil(256) || n >= (1 << 43.min(usize::BITS - 4)) {
+            return None;
+        }
+        let rs_support = SliceDirectory::validated(n, data, superblocks, samples, n_occs_smaller)?;
+        Some(Self {
+            qv: QVector {
+                data,
+                position: 2 * n,
+            },
+            rs_support,
+            n_occs_smaller,
+        })
+    }
 }
 
 impl<T, S: RSSupport> FromIterator<T> for RSQVector<S>
