@@ -60,6 +60,13 @@ impl<const B_SIZE: usize> RankDirectory for RSSupportPlain<B_SIZE, &[SuperblockP
 impl<const B_SIZE: usize, SB: AsRef<[SuperblockPlain]>, SS: AsRef<[u32]>>
     RSSupportPlain<B_SIZE, SB, SS>
 {
+    pub(super) fn payloads(&self) -> (&[SuperblockPlain], [&[u32]; 4]) {
+        (
+            self.superblocks.as_ref(),
+            self.select_samples.each_ref().map(AsRef::as_ref),
+        )
+    }
+
     /// Returns the number of occurrences of `symbol` up to the beginning
     /// of the block that contains position `i`.
     #[inline(always)]
@@ -234,11 +241,6 @@ impl<const B_SIZE: usize> RSSupportPlain<B_SIZE> {
 }
 
 impl<'a, const B: usize> RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]> {
-    #[cfg(test)]
-    pub(super) fn payloads(&self) -> (&'a [SuperblockPlain], [&'a [u32]; 4]) {
-        (self.superblocks, self.select_samples)
-    }
-
     pub(super) fn validated(
         n: usize,
         data: &[DataLine],
@@ -342,6 +344,10 @@ pub struct SuperblockPlain {
 }
 
 impl SuperblockPlain {
+    pub(crate) fn words(&self) -> &[u128; 4] {
+        &self.counters
+    }
+
     const BLOCKS_IN_SUPERBLOCK: usize = 8; // Number of blocks in each superblock
 
     /// Creates a new superblock initialized with the number of occurrences

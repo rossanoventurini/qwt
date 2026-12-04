@@ -19,8 +19,9 @@ use rs_support_plain::RSSupportPlain;
 pub(crate) use rs_support_plain::SuperblockPlain;
 
 /// Possible specializations which provide different space/time trade-offs.
-pub type RSQVector256 = RSQVector<RSSupportPlain<256>>;
-pub type RSQVector512 = RSQVector<RSSupportPlain<512>>;
+pub type RSQVector256 = OwnedRSQVector<256>;
+pub type RSQVector512 = OwnedRSQVector<512>;
+pub(crate) type OwnedRSQVector<const B: usize> = RSQVector<RSSupportPlain<B>>;
 
 /// The generic `S` is the data structure used to provide rank/select
 /// support at the level of blocks.
@@ -525,6 +526,20 @@ impl<S: RSSupport> RankDirectory for S {
     }
     fn prefetch(&self, pos: usize) {
         RSSupport::prefetch(self, pos)
+    }
+}
+
+impl<const B: usize> OwnedRSQVector<B> {
+    pub(crate) fn packed_data(&self) -> &[DataLine] {
+        &self.qv.data
+    }
+
+    pub(crate) fn rank_select_data(&self) -> (&[SuperblockPlain], [&[u32]; 4]) {
+        self.rs_support.payloads()
+    }
+
+    pub(crate) fn symbol_offsets(&self) -> [usize; 5] {
+        self.n_occs_smaller
     }
 }
 

@@ -20,6 +20,59 @@ static BYTES: Aligned<{ FIXTURE.len() }> = Aligned(*FIXTURE);
 
 type View<'a> = QwtView<'a, u8, 512>;
 
+#[test]
+fn encoders_match_plain_v1_fixtures_byte_for_byte() {
+    let bytes = QWT512::from(fixture_input()).to_qwtb_bytes().unwrap();
+    assert_eq!(bytes, FIXTURE);
+    assert_eq!(
+        View::from_bytes(&Aligned(<[u8; FIXTURE.len()]>::try_from(bytes).unwrap()).0)
+            .unwrap()
+            .get(0),
+        Some(2)
+    );
+
+    let data: Vec<u8> = (0..4).cycle().take(2048).collect();
+    let bytes = crate::QWT256Pfs::from(data.clone())
+        .to_qwtb_bytes()
+        .unwrap();
+    assert_eq!(bytes, include_bytes!("plain-256-v1.qwtb"));
+    let bytes = Aligned(<[u8; 864]>::try_from(bytes).unwrap());
+    let view = QwtView::<u8>::from_bytes(&bytes.0).unwrap();
+    assert!(view.iter().eq(data));
+    assert_eq!(view.rank(3, 2048), Some(512));
+    assert_eq!(view.select(3, 511), Some(2047));
+}
+
+#[test]
+fn encoder_handles_empty_zero_and_max_symbols() {
+    let empty = QWT512::<u8>::from(vec![]).to_qwtb_bytes().unwrap();
+    assert_eq!(empty.len(), HEADER);
+    assert_eq!(View::from_bytes(&empty).unwrap().len(), 0);
+
+    for symbol in [0, u64::MAX] {
+        let bytes = crate::QWT256::from(vec![symbol]).to_qwtb_bytes();
+        if symbol == u64::MAX && usize::BITS < 64 {
+            assert_eq!(bytes, Err(QwtbError::Invalid));
+            continue;
+        }
+        let bytes = bytes.unwrap();
+        let mut storage = vec![0; bytes.len() + 63];
+        let start = storage.as_ptr().align_offset(64);
+        storage[start..start + bytes.len()].copy_from_slice(&bytes);
+        let view = QwtView::<u64>::from_bytes(&storage[start..start + bytes.len()]).unwrap();
+        assert_eq!(view.get(0), Some(symbol));
+        assert_eq!(view.rank(symbol, 1), Some(1));
+        assert_eq!(view.select(symbol, 0), Some(0));
+    }
+}
+
+#[test]
+fn encoder_rejects_symbols_too_wide_for_reader() {
+    let mut tree = QWT512::from(vec![0u128]);
+    tree.sigma = 1u128 << usize::BITS;
+    assert_eq!(tree.to_qwtb_bytes(), Err(QwtbError::Invalid));
+}
+
 fn fixture_input() -> Vec<u8> {
     (0..20_001)
         .map(|i| match i % 7 {

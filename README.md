@@ -279,8 +279,26 @@ These readers require little-endian hosts and aligned bytes, as provided by a
 whole-file memory map. Keep the mapping immutable and untruncated for the life
 of the view. Opening validates all level payloads, so it can page in the whole
 file even though it does not copy the levels. The Huffman reader also decodes
-its code tables into owned memory. These readers do not write files or change
-how owned trees are serialized with Serde.
+its code tables into owned memory.
+
+## Encoding an owned index
+
+Call `to_qwtb_bytes()` on an owned `QWT256` or `QWT512`, or `to_hqwb_bytes()`
+on an owned `HQWT256` or `HQWT512`. The methods also accept their `Pfs` variants;
+the optional prefetch tables are not stored. For example:
+
+```rust,no_run
+use qwt::QWT512;
+
+let tree = QWT512::from(vec![2u32, 19, 2, 241]);
+let bytes = tree.to_qwtb_bytes().unwrap();
+std::fs::write("index.qwtb", bytes).unwrap();
+```
+
+The encoders hold the complete file in memory. The returned `Vec<u8>` is not
+necessarily 64-byte aligned: write it as a whole file for mapping (or copy it
+into aligned storage) before borrowing a nonempty index. Use the matching
+symbol type and block size to reopen it. This does not change Serde serialization.
 
 ## <a name="bib">Bibliography</a>
 1. Roberto Grossi, Ankur Gupta, and Jeffrey Scott Vitter. *High-order entropy-compressed text indexes.* In SODA, pages 841–850. ACM/SIAM, 2003.

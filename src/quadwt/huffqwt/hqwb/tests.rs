@@ -24,7 +24,10 @@ fn fixture_input() -> Vec<u8> {
         .collect()
 }
 
-fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u8, RS>) {
+fn check<const B: usize, RS: WTSupport, const PFS: bool>(
+    bytes: &[u8],
+    owned: &HuffQWaveletTree<u8, RS, PFS>,
+) {
     let view = HqwtView::<u8, B>::from_bytes(bytes).unwrap();
     assert!(view.lens.windows(2).any(|pair| pair[1] < pair[0]));
     for (level, dir) in view
@@ -74,8 +77,60 @@ fn check<const B: usize, RS: WTSupport>(bytes: &[u8], owned: &HuffQWaveletTree<u
 
 #[test]
 fn writer_fixtures_match_owned_queries_and_alias_payloads() {
-    check::<256, _>(&BYTES_256.0, &HQWT256::from(fixture_input()));
-    check::<512, _>(&BYTES_512.0, &HQWT512::from(fixture_input()));
+    check::<256, _, _>(&BYTES_256.0, &HQWT256::from(fixture_input()));
+    check::<512, _, _>(&BYTES_512.0, &HQWT512::from(fixture_input()));
+}
+
+fn check_encoded<const B: usize, const PFS: bool>(
+    owned: HuffQWaveletTree<u8, OwnedRSQVector<B>, PFS>,
+) {
+    let bytes = owned.to_hqwb_bytes().unwrap();
+    assert_eq!(&bytes[..6], b"HQWB\x01\x00");
+    assert_eq!(bytes[6..8], [u8::from(B == 512), 1]);
+    assert_eq!(word(&bytes, 8), Ok(10_001));
+    assert_eq!(bytes[16..22], [3, 0, 39, 0, 7, 0]);
+    assert_eq!(word(&bytes, HEADER + LEVEL), Ok(10_001));
+    let encode = HEADER + 3 * HUFF_LEVEL;
+    let first_payload = word(&bytes[HEADER..], 0).unwrap();
+    assert_eq!(
+        first_payload,
+        (encode + 39 * 8 + 7 * 4 + 31 * 12).next_multiple_of(64)
+    );
+    assert_eq!(&bytes[encode + 4..encode + 8], &2u32.to_le_bytes());
+    assert_eq!(&bytes[encode + 8..encode + 16], &[0; 8]);
+
+    let mut storage = vec![0; bytes.len() + 63];
+    let start = storage.as_ptr().align_offset(64);
+    storage[start..start + bytes.len()].copy_from_slice(&bytes);
+    check::<B, _, PFS>(&storage[start..start + bytes.len()], &owned);
+}
+
+#[test]
+fn encodes_both_block_sizes_and_omits_prefetch_tables() {
+    let data = fixture_input();
+    check_encoded(HQWT256::from(data.clone()));
+    check_encoded(crate::HQWT512Pfs::from(data));
+}
+
+#[test]
+fn encodes_empty_and_single_symbol_trees() {
+    let empty = HQWT256::<u8>::from(vec![]).to_hqwb_bytes().unwrap();
+    assert_eq!(empty.len(), HEADER);
+    assert_eq!(HqwtView::<u8>::from_bytes(&empty).unwrap().len(), 0);
+
+    let bytes = HQWT512::from(vec![9u16; 17]).to_hqwb_bytes().unwrap();
+    let mut storage = Aligned([0; 1024]);
+    storage.0[..bytes.len()].copy_from_slice(&bytes);
+    let view = HqwtView::<u16, 512>::from_bytes(&storage.0[..bytes.len()]).unwrap();
+    assert!(view.iter().eq([9; 17]));
+    assert_eq!(view.rank(9, 17), Some(17));
+    assert_eq!(view.select(9, 16), Some(16));
+}
+
+#[test]
+fn rejects_an_encode_table_that_exceeds_v1_width() {
+    let tree = HQWT256::from(vec![0u16, u16::MAX]);
+    assert_eq!(tree.to_hqwb_bytes(), Err(QwtbError::Invalid));
 }
 
 #[test]

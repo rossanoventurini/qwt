@@ -1,4 +1,4 @@
-//! Borrowed HQWB v1 reader. Level entries extend the QWTB layout with an
+//! HQWB v1. Level entries extend the QWTB layout with an
 //! eight-byte logical length; the Huffman code tables follow the directory.
 
 use std::{marker::PhantomData, mem::size_of};
@@ -6,8 +6,11 @@ use std::{marker::PhantomData, mem::size_of};
 use num_traits::AsPrimitive;
 
 use super::{HuffQWaveletTree, PrefixCode};
-use crate::quadwt::qwtb::{count, read_level, word, QwtbError, HEADER, LEVEL};
-use crate::qvector::rs_qvector::SliceRSQVector;
+use crate::quadwt::qwtb::{
+    count, count_bytes, encode_header, read_level, word, write_level, write_short, write_word,
+    QwtbError, HEADER, LEVEL,
+};
+use crate::qvector::rs_qvector::{OwnedRSQVector, SliceRSQVector};
 use crate::{RankQuad, WTIndexable, WTSupport};
 
 /// Huffman wavelet tree borrowing each level payload from HQWB bytes.
@@ -156,6 +159,62 @@ where
             return Err(Invalid);
         }
         Ok(())
+    }
+}
+
+impl<T: WTIndexable, const B: usize, const PFS: bool> HuffQWaveletTree<T, OwnedRSQVector<B>, PFS>
+where
+    usize: AsPrimitive<T>,
+{
+    /// Encode an owned tree as little-endian HQWB v1 bytes, omitting optional prefetch tables.
+    ///
+    /// The returned vector is not guaranteed to be 64-byte aligned. To use
+    /// [`HqwtView::from_bytes`], map the whole file or copy into aligned storage.
+    ///
+    /// # Errors
+    /// Returns an error if the tree's dimensions or Huffman tables do not fit the format.
+    /// In particular, the dense encode table can have at most 65,535 entries.
+    /// This is not a validator for trees obtained by deserializing untrusted input.
+    pub fn to_hqwb_bytes(&self) -> Result<Vec<u8>, QwtbError> {
+        use QwtbError::Invalid;
+        let n_levels = self.n_levels;
+        let (encode, decode) = (&self.codes_encode, &self.codes_decode);
+        if n_levels > u32::BITS as usize / 2
+            || (self.n == 0 && (n_levels != 0 || !encode.is_empty() || !decode.is_empty()))
+            || (self.n != 0
+                && (n_levels == 0 || encode.is_empty() || decode.len() != 2 * n_levels + 1))
+        {
+            return Err(Invalid);
+        }
+        let levels = self.qvs.get(..n_levels).ok_or(Invalid)?;
+        let lens = self.lens.get(..n_levels).ok_or(Invalid)?;
+        let mut bytes = encode_header::<T, B>(b"HQWB", self.n, HUFF_LEVEL * n_levels)?;
+        write_short(&mut bytes, 16, n_levels)?;
+        write_short(&mut bytes, 18, encode.len())?;
+        write_short(&mut bytes, 20, decode.len())?;
+        for code in encode {
+            bytes.extend_from_slice(&code.content.to_le_bytes());
+            bytes.extend_from_slice(&code.len.to_le_bytes());
+        }
+        for bucket in decode {
+            bytes.extend_from_slice(&count_bytes(bucket.len())?);
+            for &(content, symbol) in bucket {
+                let index: usize = symbol.as_();
+                bytes.extend_from_slice(&content.to_le_bytes());
+                bytes.extend_from_slice(&(index as u64).to_le_bytes());
+            }
+        }
+        let mut previous_len = self.n;
+        for (i, (level, &len)) in levels.iter().zip(lens).enumerate() {
+            if len == 0 || len > previous_len || (i == 0 && len != self.n) {
+                return Err(Invalid);
+            }
+            let dir = HEADER + HUFF_LEVEL * i;
+            write_word(&mut bytes, dir + LEVEL, len);
+            write_level(&mut bytes, dir, level, len)?;
+            previous_len = len;
+        }
+        Ok(bytes)
     }
 }
 
