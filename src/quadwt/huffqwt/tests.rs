@@ -36,6 +36,19 @@ fn test_small() {
 }
 
 #[test]
+fn wide_symbol_does_not_alias_symbol_zero() {
+    let qwt = HQWT256::from(vec![0u128, 1, 0, 2]);
+    assert_eq!(qwt.rank(0, 1), Some(1));
+    assert_eq!(qwt.rank_prefetch(0, 1), Some(1));
+    assert_eq!(qwt.select(0, 0), Some(0));
+
+    let absent = 1u128 << usize::BITS;
+    assert_eq!(qwt.rank(absent, 1), None);
+    assert_eq!(qwt.rank_prefetch(absent, 1), None);
+    assert_eq!(qwt.select(absent, 0), None);
+}
+
+#[test]
 fn select_cursor_follows_variable_length_codes() {
     fn check<RS: super::RSforWT>() {
         let data: Vec<u128> = (0..4_096)
@@ -306,6 +319,18 @@ fn test_serialize() {
     let des_qwt = bincode::deserialize::<HuffQWaveletTree<u8, RSQVector512>>(&s).unwrap();
 
     assert_eq!(des_qwt, qwt);
+}
+
+#[test]
+fn test_construction_is_deterministic() {
+    // Many symbols with tied frequencies: before, the order of a HashMap
+    // decided which of them got which code.
+    let sequence = (0u16..300).cycle().take(300 * 16).collect::<Vec<_>>();
+    let expected = bincode::serialize(&HQWT256::from(sequence.clone())).unwrap();
+    for _ in 0..8 {
+        let serialized = bincode::serialize(&HQWT256::from(sequence.clone())).unwrap();
+        assert_eq!(serialized, expected);
+    }
 }
 
 fn gen_seq(n: usize, sigma: usize) -> Vec<u64> {

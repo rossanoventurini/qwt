@@ -250,14 +250,7 @@ where
             ((symbol >> shift).as_() & 3) as u8
         })
     }
-}
 
-impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> QWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
-where
-    T: WTIndexable,
-    usize: AsPrimitive<T>,
-    RS: WTSupport,
-{
     /// Returns the length of the indexed sequence.
     ///
     /// # Examples
