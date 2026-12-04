@@ -15,6 +15,14 @@ pub type HqwtView<'a, T, const B: usize = 256> = HuffQWaveletTree<T, SliceRSQVec
 
 const HUFF_LEVEL: usize = LEVEL + 8;
 
+impl<'a, T, const B: usize> HqwtView<'a, T, B> {
+    /// Borrows the validated level at zero-based index `index` (root first).
+    /// Returns `None` for an empty tree or an out-of-range index.
+    pub fn level(&self, index: usize) -> Option<&SliceRSQVector<'a, B>> {
+        self.qvs.get(index)
+    }
+}
+
 impl<'a, T: WTIndexable, const B: usize> HqwtView<'a, T, B>
 where
     usize: AsPrimitive<T>,

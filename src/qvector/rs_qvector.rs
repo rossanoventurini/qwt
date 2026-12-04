@@ -16,7 +16,7 @@ use crate::{AccessQuad, RankQuad, SelectQuad, WTSupport};
 /// Alternative representations to support Rank/Select queries at the level of blocks
 mod rs_support_plain;
 use rs_support_plain::RSSupportPlain;
-pub(crate) use rs_support_plain::SuperblockPlain;
+pub use rs_support_plain::SuperblockPlain;
 
 /// Possible specializations which provide different space/time trade-offs.
 pub type RSQVector256 = RSQVector<RSSupportPlain<256>>;
@@ -530,16 +530,46 @@ impl<S: RSSupport> RankDirectory for S {
 
 type SliceDirectory<'a, const B: usize> = RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]>;
 
-#[doc(hidden)]
+/// A validated packed level borrowed from a QWTB or HQWB index.
+///
+/// `B` is the number of digits per rank block (256 or 512).
+/// [`Self::len`] and the level's rank/select traits use the logical length.
 pub type SliceRSQVector<'a, const B: usize> = RSQVector<SliceDirectory<'a, B>, &'a [DataLine]>;
 
 impl<'a, const B: usize> SliceRSQVector<'a, B> {
+    /// Cumulative digit counts: entry `d` counts digits strictly less than `d`.
+    /// Entry 4 equals the logical length.
+    pub fn digit_offsets(&self) -> [usize; 5] {
+        self.n_occs_smaller
+    }
+
+    /// Packed data lines in level order, each covering 256 slots.
+    /// The last line's slots at or beyond [`Self::len`] are unspecified padding.
+    pub fn data_lines(&self) -> &'a [DataLine] {
+        self.qv.data
+    }
+
+    /// Rank superblocks in level order, each covering eight `B`-digit blocks.
+    /// If the length is superblock-aligned, the final entry starts at the
+    /// logical end of the level. Do not use block counters beyond that end.
+    pub fn superblocks(&self) -> &'a [SuperblockPlain] {
+        self.rs_support.payloads().0
+    }
+
+    /// Select samples in digit order. For a present digit, sample `k` is the
+    /// superblock index of its zero-based occurrence `k * 8192`, except that
+    /// the last entry is always a sentinel indexing the final superblock.
+    /// An absent digit has an initial sample of zero followed by the sentinel.
+    pub fn select_samples(&self) -> [&'a [u32]; 4] {
+        self.rs_support.payloads().1
+    }
+
     #[cfg(test)]
     pub(crate) fn payload_addresses(&self) -> [*const u8; 6] {
-        let (superblocks, samples) = self.rs_support.payloads();
+        let samples = self.select_samples();
         std::array::from_fn(|i| match i {
-            0 => self.qv.data.as_ptr().cast(),
-            1 => superblocks.as_ptr().cast(),
+            0 => self.data_lines().as_ptr().cast(),
+            1 => self.superblocks().as_ptr().cast(),
             _ => samples[i - 2].as_ptr().cast(),
         })
     }

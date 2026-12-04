@@ -234,7 +234,6 @@ impl<const B_SIZE: usize> RSSupportPlain<B_SIZE> {
 }
 
 impl<'a, const B: usize> RSSupportPlain<B, &'a [SuperblockPlain], &'a [u32]> {
-    #[cfg(test)]
     pub(super) fn payloads(&self) -> (&'a [SuperblockPlain], [&'a [u32]; 4]) {
         (self.superblocks, self.select_samples)
     }
@@ -328,21 +327,41 @@ impl<const B_SIZE: usize, SB, SS> RSSupportPlain<B_SIZE, SB, SS> {
     }
 }
 
-/// Stores counters for a superblock and its blocks.
-/// We use a u128 for each of the 4 symbols.
-/// A u128 is subdivided as follows:
-/// - First 44 bits to store superblock counters
-/// - Next 84 to store counters for 7 (out of 8) blocks (the first one is excluded)
+/// Packed rank counters for a superblock of eight blocks.
+///
+/// Block indices are zero-based within this superblock. Counters at block
+/// starts beyond the level's logical end are not logical ranks.
 #[derive(Debug, Default, Copy, Clone, Serialize, Deserialize, MemSize, MemDbg, PartialEq)]
 #[mem_size(flat)]
 #[repr(C, align(64))]
-#[doc(hidden)]
 pub struct SuperblockPlain {
     counters: [u128; 4],
 }
 
 impl SuperblockPlain {
     const BLOCKS_IN_SUPERBLOCK: usize = 8; // Number of blocks in each superblock
+
+    /// Counts `digit` from the level start up to this block's start, exclusive.
+    /// Returns `None` for a digit outside `0..4` or a block outside `0..8`.
+    #[inline]
+    pub fn rank(&self, digit: u8, block: usize) -> Option<usize> {
+        (digit < 4 && block < Self::BLOCKS_IN_SUPERBLOCK).then(|| self.get_rank(digit, block))
+    }
+
+    /// Counts `digit` up to this superblock's start, exclusive.
+    /// Returns `None` for a digit outside `0..4`.
+    #[inline]
+    pub fn superblock_counter(&self, digit: u8) -> Option<usize> {
+        self.rank(digit, 0)
+    }
+
+    /// Counts `digit` from this superblock's start up to this block's start, exclusive.
+    /// Returns `None` for a digit outside `0..4` or a block outside `0..8`.
+    #[inline]
+    pub fn block_counter(&self, digit: u8, block: usize) -> Option<usize> {
+        (digit < 4 && block < Self::BLOCKS_IN_SUPERBLOCK)
+            .then(|| self.get_block_counter(digit, block))
+    }
 
     /// Creates a new superblock initialized with the number of occurrences
     /// of the four symbols from the beginning of the text.
@@ -396,12 +415,12 @@ impl SuperblockPlain {
         }
     }
 
-    /// Returns the largest block id for `symbol` in this superblock
-    /// such that its counter is smaller than `target` value.
+    /// Returns the block index and relative counter for the one-based `target`
+    /// occurrence of `symbol` within this superblock. `target` must refer to an
+    /// existing logical occurrence in the superblock.
     ///
-    /// # TODO
-    /// The loop is not (auto)vectorized but we know we are just searching for the
-    /// predecessor x of a 12bit value in the last 84 bits of a u128.
+    /// # Panics
+    /// Panics if `symbol` is not in `0..4`.
     #[inline(always)]
     pub fn block_predecessor(&self, symbol: u8, target: usize) -> (usize, usize) {
         let mut cnt = self.counters[symbol as usize];

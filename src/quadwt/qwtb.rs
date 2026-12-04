@@ -37,6 +37,14 @@ pub(super) const LEVEL: usize = 128;
 const _: () = assert!(size_of::<DataLine>() == 64 && align_of::<DataLine>() == 64);
 const _: () = assert!(size_of::<SuperblockPlain>() == 64 && align_of::<SuperblockPlain>() == 64);
 
+impl<'a, T, const B: usize> QwtView<'a, T, B> {
+    /// Borrows the validated level at zero-based index `index` (root first).
+    /// Returns `None` for an empty tree or an out-of-range index.
+    pub fn level(&self, index: usize) -> Option<&SliceRSQVector<'a, B>> {
+        self.qvs.get(index)
+    }
+}
+
 impl<'a, T: WTIndexable, const B: usize> QwtView<'a, T, B>
 where
     usize: AsPrimitive<T>,

@@ -14,20 +14,60 @@ use num_traits::AsPrimitive;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-// A quad vector is made of `DataLine`s. Each line consists of
-// four u128, so each `DataLine` is 512 bits and fits in a cache line.
-// This way, it is easier to force the alignment to 64 bytes.
-//
-// We support `access`, `rank`, and `select queries for each line.
+/// A packed line of 256 quaternary digits.
+///
+/// Queries on a line address its physical slots, including any trailing padding.
+/// Padding in a borrowed level is not validated and need not be zero.
 #[derive(Copy, Clone, Default, Eq, PartialEq, Serialize, MemSize, MemDbg, Deserialize, Debug)]
 #[mem_size(flat)]
 #[repr(C, align(64))]
-#[doc(hidden)]
 pub struct DataLine {
     words: [u128; 4],
 }
 
 impl DataLine {
+    /// Counts all four digits in the exclusive prefix `0..end`, in digit order.
+    /// Returns `None` if `end > 256`. The prefix may include physical padding.
+    #[inline]
+    pub fn rank_all(&self, end: usize) -> Option<[usize; 4]> {
+        if end > 256 {
+            return None;
+        }
+        let (mut high, mut low, mut both) = (0, 0, 0);
+        for (word, len) in [end.min(128), end.saturating_sub(128)].into_iter().enumerate() {
+            if len == 0 {
+                break;
+            }
+            let mask = u128::MAX >> (128 - len);
+            let h = self.words[word] & mask;
+            let l = self.words[word + 2] & mask;
+            high += h.count_ones() as usize;
+            low += l.count_ones() as usize;
+            both += (h & l).count_ones() as usize;
+        }
+        Some([end - high - (low - both), low - both, high - both, both])
+    }
+
+    /// Returns the slot of the zero-based `occurrence` of `digit` in this line.
+    /// Searches all 256 slots, including padding. Returns `None` for an invalid
+    /// digit or a missing occurrence.
+    #[inline]
+    pub fn select(&self, digit: u8, mut occurrence: usize) -> Option<usize> {
+        if digit >= 4 {
+            return None;
+        }
+        let (first, second) = self.normalize(digit);
+        for (half, bits) in [first, second].into_iter().enumerate() {
+            let count = bits.count_ones() as usize;
+            if occurrence < count {
+                let offset = crate::utils::select_in_word_u128(bits, occurrence as u64) as usize;
+                return Some(128 * half + offset);
+            }
+            occurrence -= count;
+        }
+        None
+    }
+
     const MASK: u128 = 3;
 
     const REPEATEDSYMB: [u128; 2] = [
@@ -68,7 +108,9 @@ impl DataLine {
 impl AccessQuad for DataLine {
     #[inline(always)]
     fn get(&self, i: usize) -> Option<u8> {
-        assert!(i < 256);
+        if i >= 256 {
+            return None;
+        }
         // SAFETY: bounds already checked
         Some(unsafe { self.get_unchecked(i) })
     }
@@ -128,8 +170,6 @@ impl RankQuad for DataLine {
         rank as usize
     }
 }
-
-// The trait SelectQuad is not implemented because RSSupport needs to it by hand :-)
 
 #[derive(Clone, Eq, PartialEq, Serialize, MemSize, MemDbg, Debug)]
 pub struct QVector<D = Box<[DataLine]>> {
