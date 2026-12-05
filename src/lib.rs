@@ -10,6 +10,7 @@ use std::{
 };
 
 use num_traits::AsPrimitive;
+pub use qvector::DataLine;
 pub use qvector::QVector;
 pub use qvector::QVectorBuilder;
 
@@ -32,10 +33,13 @@ pub mod utils;
 pub use qvector::rs_qvector::RSQVector;
 pub use qvector::rs_qvector::RSQVector256;
 pub use qvector::rs_qvector::RSQVector512;
+pub use qvector::rs_qvector::SuperblockPlain;
 
 pub mod quadwt;
 pub use quadwt::huffqwt::HuffQWaveletTree;
+pub use quadwt::huffqwt::PrefixCode;
 pub use quadwt::QWaveletTree;
+pub use quadwt::RangeDistinctIter;
 pub use quadwt::WTIndexable;
 
 pub mod binwt;
@@ -238,6 +242,21 @@ pub trait RankQuad {
     /// Calling this method with an out-of-bounds index or with a symbol larger than
     /// 3 is undefined behavior.
     unsafe fn rank_unchecked(&self, symbol: u8, i: usize) -> usize;
+
+    /// Ranks of all four symbols `0..3` up to position `i` (excluded).
+    /// Default: four independent `rank_unchecked` calls.
+    ///
+    /// # Safety
+    /// Calling this method with an out-of-bounds index is undefined behavior.
+    #[inline(always)]
+    unsafe fn rank_all_unchecked(&self, i: usize) -> [usize; 4] {
+        [
+            self.rank_unchecked(0, i),
+            self.rank_unchecked(1, i),
+            self.rank_unchecked(2, i),
+            self.rank_unchecked(3, i),
+        ]
+    }
 }
 
 /// A trait for the support of `select` query over the alphabet [0..3].
