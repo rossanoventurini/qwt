@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     utils::stable_partition_of_4_with_codes, AccessUnsigned, OccsRangeUnsigned, QVectorBuilder,
-    RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, MAX_QUAD_LEVELS,
+    RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, WTSupport, MAX_QUAD_LEVELS,
 };
 
 use super::{prefetch_support::PrefetchSupport, select_cursor_from_path, RSforWT};
@@ -37,6 +37,9 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
     phantom_data: PhantomData<T>,
     prefetch_support: Option<Vec<PrefetchSupport>>,
 }
+
+pub(super) mod hqwb;
+pub use hqwb::HqwtView;
 
 struct LenInfo(usize, u32); //symbol, len
 
@@ -89,6 +92,47 @@ fn craft_wm_codes(lengths: &[(usize, u32)], sigma: usize) -> Vec<PrefixCode> {
     assignments
 }
 
+fn huffman_lengths(mut symbol_freqs: Vec<(usize, usize)>) -> Vec<(usize, u32)> {
+    // Make ties deterministic for the owned encoder and bounded writer.
+    symbol_freqs.sort_unstable_by_key(|&(symbol, f)| (f, symbol));
+    let (symbols, mut weights): (Vec<usize>, Vec<usize>) = symbol_freqs.into_iter().unzip();
+    Coding::from_sorted(BitsPerFragment(2), symbols.into_boxed_slice(), &mut weights)
+        .codes()
+        .map(|(&symbol, code)| (symbol, code.len))
+        .collect()
+}
+
+type DecodeTable<T> = Vec<Vec<(u32, T)>>;
+
+pub(super) fn huffman_tables<T>(
+    sigma: usize,
+    symbol_freqs: Vec<(usize, usize)>,
+) -> Option<(Vec<PrefixCode>, DecodeTable<T>)>
+where
+    usize: AsPrimitive<T>,
+    T: Copy + 'static,
+{
+    if symbol_freqs.is_empty() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let lengths = huffman_lengths(symbol_freqs);
+    let max = lengths.iter().map(|&(_, len)| len).max()?;
+    if max > u32::BITS / 2 {
+        return None;
+    }
+    let codes = craft_wm_codes(&lengths, sigma);
+    let mut decode = vec![Vec::new(); 2 * max as usize + 1];
+    for (i, code) in codes.iter().enumerate() {
+        if code.len != 0 {
+            decode[code.len as usize].push((code.content, i.as_()));
+        }
+    }
+    for bucket in &mut decode {
+        bucket.sort_unstable_by_key(|(content, _)| *content);
+    }
+    Some((codes, decode))
+}
+
 impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
 where
     T: WTIndexable,
@@ -137,22 +181,13 @@ where
             freqs[c.as_()] += 1;
         }
 
-        // `Coding::from_sorted` wants frequencies in non-decreasing order.
-        // Ties are broken by symbol to make the code lengths deterministic.
-        let mut symbol_freqs = freqs
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, f)| f != 0)
-            .collect::<Vec<_>>();
-        symbol_freqs.sort_unstable_by_key(|&(symbol, f)| (f, symbol));
-        let (symbols, mut weights): (Vec<usize>, Vec<usize>) = symbol_freqs.into_iter().unzip();
-
-        let coding =
-            Coding::from_sorted(BitsPerFragment(2), symbols.into_boxed_slice(), &mut weights);
-        let lengths = coding
-            .codes()
-            .map(|(&symbol, code)| (symbol, code.len))
-            .collect::<Vec<_>>();
+        let lengths = huffman_lengths(
+            freqs
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, f)| f != 0)
+                .collect(),
+        );
 
         let codes = craft_wm_codes(&lengths, sigma.as_());
 
@@ -235,15 +270,6 @@ where
         }
     }
 
-    #[inline]
-    fn code_for_symbol(&self, symbol: T) -> Option<&PrefixCode> {
-        let index: usize = symbol.as_();
-        if index.as_() != symbol {
-            return None;
-        }
-        self.codes_encode.get(index).filter(|code| code.len != 0)
-    }
-
     /// Iterates the positions of `symbol` in ascending order without allocating.
     ///
     /// Returns `None` if the symbol is absent, including in an empty tree.
@@ -263,6 +289,22 @@ where
 
         let levels = self.qvs.get(..code.len as usize / 2)?;
         select_cursor_from_path(levels, self.n, |shift| ((code.content >> shift) & 3) as u8)
+    }
+}
+
+impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
+where
+    T: WTIndexable,
+    usize: AsPrimitive<T>,
+    RS: WTSupport,
+{
+    #[inline]
+    fn code_for_symbol(&self, symbol: T) -> Option<&PrefixCode> {
+        let index: usize = symbol.as_();
+        if index.as_() != symbol {
+            return None;
+        }
+        self.codes_encode.get(index).filter(|code| code.len != 0)
     }
 
     /// Returns the length of the indexed sequence.
@@ -599,7 +641,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> AccessUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = T;
 
@@ -702,7 +744,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> OccsRangeUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Iter<'a>
         = HuffOccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
@@ -718,12 +760,12 @@ where
     fn occs_range<R: RangeBounds<usize>>(&self, range: R) -> Option<Self::Iter<'_>> {
         let start = match range.start_bound() {
             Bound::Included(start) => *start,
-            Bound::Excluded(start) => *start + 1,
+            Bound::Excluded(start) => start.checked_add(1)?,
             Bound::Unbounded => 0,
         };
 
         let end = match range.end_bound() {
-            Bound::Included(end) => *end + 1,
+            Bound::Included(end) => end.checked_add(1)?,
             Bound::Excluded(end) => *end,
             Bound::Unbounded => self.n,
         };
@@ -778,7 +820,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> Iterator
     for HuffOccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
 where
     T: WTIndexable,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = (T, usize);
 
@@ -833,7 +875,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> RankUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the rank of `symbol` up to position `i` **excluded**.
     ///
@@ -921,7 +963,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> SelectUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the position of the `i+1`-th occurrence of symbol `symbol`.
     ///
@@ -946,6 +988,9 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
+        if i >= self.n {
+            return None;
+        }
         let code = self.code_for_symbol(symbol)?;
 
         if self.n_levels > MAX_QUAD_LEVELS {
@@ -1017,7 +1062,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
@@ -1041,7 +1086,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
