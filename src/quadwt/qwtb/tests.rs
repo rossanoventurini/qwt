@@ -129,3 +129,12 @@ fn empty_view_has_no_levels_and_handles_queries() {
     assert_eq!(unsafe { view.rank_prefetch_unchecked(0, 0) }, 0);
     assert_eq!(view.select(0, 0), None);
 }
+
+#[test]
+fn range_occurrences_preserve_wide_symbols() {
+    let tree = QWT512::from(vec![1u64 << 32, u64::MAX, 1]);
+    assert!(tree
+        .occs_range(..)
+        .unwrap()
+        .eq([(1, 1), (1 << 32, 1), (u64::MAX, 1)]));
+}
