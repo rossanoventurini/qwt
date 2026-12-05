@@ -44,6 +44,11 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
 mod hqwb;
 pub use hqwb::HqwtView;
 
+impl<T, RS: WTSupport, const P: bool> super::select_cursor_source::Sealed
+    for HuffQWaveletTree<T, RS, P>
+{
+}
+
 impl<T, RS: WTSupport, const P: bool> SelectCursorSource for HuffQWaveletTree<T, RS, P> {
     fn select_cursor_next<const N: usize>(
         &self,

@@ -103,8 +103,25 @@ pub struct SelectCursorState<const N: usize> {
     remaining: Range<usize>,
 }
 
+mod select_cursor_source {
+    pub trait Sealed {}
+}
+
 /// A quaternary wavelet tree (owned or borrowed) that can advance detached select state.
-pub trait SelectCursorSource {
+///
+/// Only this crate's tree types can implement this trait.
+///
+/// ```compile_fail,E0277
+/// use qwt::{SelectCursorSource, SelectCursorState};
+///
+/// struct Closed;
+/// impl SelectCursorSource for Closed {
+///     fn select_cursor_next<const N: usize>(&self, _: &mut SelectCursorState<N>) -> Option<usize> {
+///         None
+///     }
+/// }
+/// ```
+pub trait SelectCursorSource: select_cursor_source::Sealed {
     #[doc(hidden)]
     fn select_cursor_next<const N: usize>(&self, state: &mut SelectCursorState<N>)
         -> Option<usize>;
@@ -231,6 +248,8 @@ fn select_cursor_state_from_path<RS: WTSupport, const N: usize>(
         remaining: 0..end.checked_sub(begin)?,
     })
 }
+
+impl<T, RS: WTSupport, const P: bool> select_cursor_source::Sealed for QWaveletTree<T, RS, P> {}
 
 impl<T, RS: WTSupport, const P: bool> SelectCursorSource for QWaveletTree<T, RS, P> {
     fn select_cursor_next<const N: usize>(
