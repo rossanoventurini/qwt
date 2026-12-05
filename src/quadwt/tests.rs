@@ -355,6 +355,13 @@ fn rnv_scan_oracle(seq: &[u8], range: std::ops::Range<usize>, target: u8) -> Opt
 }
 
 #[test]
+fn test_range_next_value_at_symbol_max() {
+    let qwt = QWT256::from(vec![u64::MAX]);
+    assert_eq!(qwt.range_next_value(0..1, u64::MAX), Some(u64::MAX));
+    assert_eq!(qwt.range_next_value(0..1, u64::MAX - 1), Some(u64::MAX));
+}
+
+#[test]
 fn test_range_next_value_edge_cases() {
     let data = vec![1u8, 0, 1, 0, 2, 4, 5, 3];
     let qwt = QWT256::from(data.clone());

@@ -375,7 +375,7 @@ where
     pub unsafe fn range_next_value_unchecked(&self, range: Range<usize>, target: T) -> Option<T> {
         // Guided successor on the wavelet matrix.
         //
-        // At level `ℓ` the current symbol interval [sym_lo, sym_hi) is split into
+        // At level `ℓ` the current symbol interval [sym_lo, sym_hi] is split into
         // 4 equal-width child intervals (2 bits). We only enter a child if the
         // projected row interval is nonempty AND the child symbol interval
         // intersects [target, +∞). Among viable children we try left-to-right
@@ -384,18 +384,17 @@ where
         // This matches the encoding used by `get`/`rank` (MSB-first 2-bit digits
         // over `n_levels` levels), so leaf `sym_lo` is the decoded symbol.
         #[derive(Clone, Copy)]
-        struct Frame {
+        struct Frame<T> {
             start: usize,
             end: usize,
             level: usize,
-            sym_lo: usize,
+            sym_lo: T,
             // width of this node's alphabet interval = 4^(n_levels - level)
             // stored as log2_width = 2 * (n_levels - level)
             log2_width: u32,
         }
 
         let n_levels = self.n_levels;
-        let target_us: usize = target.as_();
 
         // Full universe width is 4^n_levels = 2^(2*n_levels).
         let full_log2: u32 = 2 * n_levels as u32;
@@ -404,15 +403,15 @@ where
             start: 0,
             end: 0,
             level: 0,
-            sym_lo: 0,
+            sym_lo: T::zero(),
             log2_width: 0,
-        }; 128];
+        }; 1 + 3 * MAX_QUAD_LEVELS];
         let mut sp: usize = 1;
         stack[0] = Frame {
             start: range.start,
             end: range.end,
             level: 0,
-            sym_lo: 0,
+            sym_lo: T::zero(),
             log2_width: full_log2,
         };
 
@@ -426,8 +425,8 @@ where
 
             // Leaf: single symbol interval of width 1.
             if cur.log2_width == 0 {
-                if cur.sym_lo >= target_us {
-                    return Some(cur.sym_lo.as_());
+                if cur.sym_lo >= target {
+                    return Some(cur.sym_lo);
                 }
                 continue;
             }
@@ -435,27 +434,26 @@ where
             // SAFETY: level < n_levels when log2_width > 0
             let qv = unsafe { self.qvs.get_unchecked(cur.level) };
             let child_log = cur.log2_width - 2;
-            let child_width = 1usize << child_log;
+            let child_width = T::one() << child_log as usize;
 
             // Collect viable children b=0..3 left-to-right, then push reverse.
-            let mut cand_b = [0u8; 4];
             let mut cand_s = [0usize; 4];
             let mut cand_e = [0usize; 4];
-            let mut cand_lo = [0usize; 4];
+            let mut cand_lo = [T::zero(); 4];
             let mut nc = 0usize;
 
             for b in 0..4u8 {
-                let child_sym_lo = cur.sym_lo + (b as usize) * child_width;
-                let child_sym_hi = child_sym_lo + child_width;
+                let digit: T = (b as usize).as_();
+                let child_sym_lo = cur.sym_lo | (digit << child_log as usize);
+                let child_sym_hi = child_sym_lo | (child_width - T::one());
                 // Child entirely < target → skip.
-                if child_sym_hi <= target_us {
+                if child_sym_hi < target {
                     continue;
                 }
                 let lo = unsafe { qv.rank_unchecked(b, cur.start) };
                 let hi = unsafe { qv.rank_unchecked(b, cur.end) };
                 if hi > lo {
                     let offset = unsafe { qv.occs_smaller_unchecked(b) };
-                    cand_b[nc] = b;
                     cand_s[nc] = offset + lo;
                     cand_e[nc] = offset + hi;
                     cand_lo[nc] = child_sym_lo;
@@ -464,7 +462,7 @@ where
             }
 
             for i in (0..nc).rev() {
-                debug_assert!(sp < 128);
+                debug_assert!(sp < stack.len());
                 stack[sp] = Frame {
                     start: cand_s[i],
                     end: cand_e[i],
