@@ -648,7 +648,6 @@ where
         if range.start >= range.end || range.end > self.n || self.n_levels == 0 {
             return;
         }
-        out.reserve(range.end - range.start);
         // SAFETY: range is in-bounds on the top level.
         unsafe {
             self.extract_range_distinct_rec(0, range.start, range.end, T::zero(), out);

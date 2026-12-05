@@ -434,3 +434,13 @@ fn test_extract_range_empty_tree() {
     assert!(qwt.extract_range_distinct(0..0).is_empty());
     assert_eq!(qwt.get_and_rank(0), None);
 }
+
+#[test]
+fn extract_range_distinct_reuses_a_one_symbol_buffer() {
+    let qwt = QWT256::from(vec![7u64; 4096]);
+    let mut out = Vec::with_capacity(1);
+    let capacity = out.capacity();
+    qwt.extract_range_distinct_into(0..4096, &mut out);
+    assert_eq!(out, [7]);
+    assert_eq!(out.capacity(), capacity);
+}
