@@ -634,7 +634,7 @@ where
         stack.push(OccsRangeFrame {
             range,
             level: 0,
-            bit_path: 0,
+            bit_path: T::zero(),
         });
 
         OccsRangeIter { tree: self, stack }
@@ -643,13 +643,13 @@ where
 
 pub struct OccsRangeIter<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> {
     tree: &'a QWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>,
-    stack: Vec<OccsRangeFrame>,
+    stack: Vec<OccsRangeFrame<T>>,
 }
 
-struct OccsRangeFrame {
+struct OccsRangeFrame<T> {
     range: Range<usize>,
     level: usize,
-    bit_path: usize,
+    bit_path: T,
 }
 
 impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> Iterator
@@ -666,7 +666,7 @@ where
         while let Some(cur) = self.stack.pop() {
             // have we reached the bottom of the tree?
             if cur.level == self.tree.n_levels {
-                return Some((cur.bit_path.as_(), cur.range.end - cur.range.start));
+                return Some((cur.bit_path, cur.range.end - cur.range.start));
             }
 
             // SAFETY: we necessarily find a leaf above before running out of levels
@@ -689,7 +689,7 @@ where
                 let frame = OccsRangeFrame {
                     range: offset + lo..offset + hi,
                     level: cur.level + 1,
-                    bit_path: (cur.bit_path << 2) | (bit as usize),
+                    bit_path: (cur.bit_path << 2) | (bit as usize).as_(),
                 };
 
                 self.stack.push(frame);
