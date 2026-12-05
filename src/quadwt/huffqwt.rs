@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     utils::stable_partition_of_4_with_codes, AccessUnsigned, OccsRangeUnsigned, QVectorBuilder,
-    RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, MAX_QUAD_LEVELS,
+    RankUnsigned, SelectUnsigned, WTIndexable, WTIterator, WTSupport, MAX_QUAD_LEVELS,
 };
 
-use super::{prefetch_support::PrefetchSupport, select_cursor_from_path, RSforWT};
+use super::{
+    prefetch_support::PrefetchSupport, select_cursor_from_path, select_cursor_state_from_path,
+    RSforWT, SelectCursorSource, SelectCursorState,
+};
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize, MemDbg, MemSize, Debug)]
 #[mem_size(flat)]
@@ -36,6 +39,23 @@ pub struct HuffQWaveletTree<T, RS, const WITH_PREFETCH_SUPPORT: bool = false> {
     lens: Vec<usize>,                 // Length of each qv
     phantom_data: PhantomData<T>,
     prefetch_support: Option<Vec<PrefetchSupport>>,
+}
+
+mod hqwb;
+pub use hqwb::HqwtView;
+
+impl<T, RS: WTSupport, const P: bool> super::select_cursor_source::Sealed
+    for HuffQWaveletTree<T, RS, P>
+{
+}
+
+impl<T, RS: WTSupport, const P: bool> SelectCursorSource for HuffQWaveletTree<T, RS, P> {
+    fn select_cursor_next<const N: usize>(
+        &self,
+        state: &mut SelectCursorState<N>,
+    ) -> Option<usize> {
+        state.next(&self.qvs)
+    }
 }
 
 struct LenInfo(usize, u32); //symbol, len
@@ -234,7 +254,14 @@ where
             phantom_data: PhantomData,
         }
     }
+}
 
+impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> HuffQWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
+where
+    T: WTIndexable,
+    usize: AsPrimitive<T>,
+    RS: WTSupport,
+{
     #[inline]
     fn code_for_symbol(&self, symbol: T) -> Option<&PrefixCode> {
         let index: usize = symbol.as_();
@@ -256,13 +283,27 @@ where
     /// assert!(qwt.select_cursor(1).unwrap().eq([0, 2, 4]));
     /// ```
     pub fn select_cursor(&self, symbol: T) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
+        let (levels, digits) = self.select_path(symbol)?;
+        select_cursor_from_path(levels, self.n, digits)
+    }
+
+    /// Creates detachable select state without allocating, with the same symbol
+    /// handling as [`Self::select_cursor`]. Returns `None` if the symbol's
+    /// Huffman path exceeds `N` levels (16 levels cover all stored codes).
+    pub fn select_state<const N: usize>(&self, symbol: T) -> Option<SelectCursorState<N>> {
+        let (levels, digits) = self.select_path(symbol)?;
+        select_cursor_state_from_path(levels, self.n, digits)
+    }
+
+    fn select_path(&self, symbol: T) -> Option<(&[RS], impl Fn(usize) -> u8)> {
         let code = self.code_for_symbol(symbol)?;
         if code.len > u32::BITS || code.len % 2 != 0 {
             return None;
         }
 
         let levels = self.qvs.get(..code.len as usize / 2)?;
-        select_cursor_from_path(levels, self.n, |shift| ((code.content >> shift) & 3) as u8)
+        let content = code.content;
+        Some((levels, move |shift| ((content >> shift) & 3) as u8))
     }
 
     /// Returns the length of the indexed sequence.
@@ -599,7 +640,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> AccessUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = T;
 
@@ -702,7 +743,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> OccsRangeUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Iter<'a>
         = HuffOccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
@@ -718,12 +759,12 @@ where
     fn occs_range<R: RangeBounds<usize>>(&self, range: R) -> Option<Self::Iter<'_>> {
         let start = match range.start_bound() {
             Bound::Included(start) => *start,
-            Bound::Excluded(start) => *start + 1,
+            Bound::Excluded(start) => start.checked_add(1)?,
             Bound::Unbounded => 0,
         };
 
         let end = match range.end_bound() {
-            Bound::Included(end) => *end + 1,
+            Bound::Included(end) => end.checked_add(1)?,
             Bound::Excluded(end) => *end,
             Bound::Unbounded => self.n,
         };
@@ -778,7 +819,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> Iterator
     for HuffOccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
 where
     T: WTIndexable,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = (T, usize);
 
@@ -833,7 +874,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> RankUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the rank of `symbol` up to position `i` **excluded**.
     ///
@@ -921,7 +962,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> SelectUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the position of the `i+1`-th occurrence of symbol `symbol`.
     ///
@@ -946,6 +987,9 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
+        if i >= self.n {
+            return None;
+        }
         let code = self.code_for_symbol(symbol)?;
 
         if self.n_levels > MAX_QUAD_LEVELS {
@@ -1017,7 +1061,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
@@ -1041,7 +1085,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,

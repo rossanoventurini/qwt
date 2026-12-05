@@ -53,6 +53,9 @@ use std::ops::{Bound, Range, RangeBounds, Shl, Shr};
 
 pub mod huffqwt;
 
+mod qwtb;
+pub use qwtb::{QwtView, QwtbError};
+
 mod prefetch_support;
 use crate::quadwt::prefetch_support::PrefetchSupport;
 
@@ -79,38 +82,183 @@ where
 {
 }
 
+#[derive(Clone, Copy, Default)]
+struct SelectLevel {
+    digit: u8,
+    begin: usize,
+    rank_begin: usize,
+    prev: usize,
+    prev_i: usize,
+}
+
+/// Select progress that can be stored separately from its tree.
+///
+/// Resume only with the same unchanged tree (or an identical view of its data).
+/// The state does not identify the tree: a different tree may return incorrect
+/// positions or exhaust the cursor early, but cannot cause undefined behavior.
+/// Stores up to `N` levels inline, without allocation or references.
+pub struct SelectCursorState<const N: usize> {
+    path: [SelectLevel; N],
+    depth: usize,
+    remaining: Range<usize>,
+}
+
+mod select_cursor_source {
+    pub trait Sealed {}
+}
+
+/// A quaternary wavelet tree (owned or borrowed) that can advance detached select state.
+///
+/// Only this crate's tree types can implement this trait.
+///
+/// ```compile_fail,E0277
+/// use qwt::{SelectCursorSource, SelectCursorState};
+///
+/// struct Closed;
+/// impl SelectCursorSource for Closed {
+///     fn select_cursor_next<const N: usize>(&self, _: &mut SelectCursorState<N>) -> Option<usize> {
+///         None
+///     }
+/// }
+/// ```
+pub trait SelectCursorSource: select_cursor_source::Sealed {
+    #[doc(hidden)]
+    fn select_cursor_next<const N: usize>(&self, state: &mut SelectCursorState<N>)
+        -> Option<usize>;
+}
+
+impl<const N: usize> SelectCursorState<N> {
+    /// Number of positions remaining in the original tree.
+    pub fn len(&self) -> usize {
+        self.remaining.len()
+    }
+
+    /// Whether the cursor has no positions left.
+    pub fn is_empty(&self) -> bool {
+        self.remaining.is_empty()
+    }
+
+    /// Moves forward to an absolute zero-based occurrence, without visiting skipped positions.
+    /// Returns whether the target can be read next. A backward target leaves this
+    /// cursor unchanged; a target at or beyond the end exhausts it.
+    pub fn skip_to(&mut self, occurrence: usize) -> bool {
+        if occurrence < self.remaining.start {
+            return false;
+        }
+        self.remaining.start = occurrence.min(self.remaining.end);
+        !self.is_empty()
+    }
+
+    /// Advances by one position using a temporary borrow of the same unchanged tree.
+    /// Returns `None` on exhaustion or detected mismatch, exhausting the cursor in either case.
+    pub fn next_in(&mut self, tree: &impl SelectCursorSource) -> Option<usize> {
+        tree.select_cursor_next(self)
+    }
+
+    fn next<RS: WTSupport>(&mut self, levels: &[RS]) -> Option<usize> {
+        let occurrence = self.remaining.next()?;
+        let position = levels.get(..self.depth).and_then(|levels| {
+            select_cursor_step::<RS, true>(levels, &mut self.path[..self.depth], occurrence)
+        });
+        if position.is_none() {
+            self.remaining.start = self.remaining.end;
+        }
+        position
+    }
+}
+
+fn select_cursor_step<RS: WTSupport, const CHECK_HINT: bool>(
+    levels: &[RS],
+    path: &mut [SelectLevel],
+    mut occurrence: usize,
+) -> Option<usize> {
+    for (vector, entry) in levels.iter().zip(path).rev() {
+        let SelectLevel {
+            digit,
+            begin,
+            rank_begin,
+            prev,
+            prev_i,
+        } = *entry;
+        let i = rank_begin.checked_add(occurrence)?;
+        let position = if CHECK_HINT && prev_i == usize::MAX {
+            vector.select(digit, i)?
+        } else {
+            // Detached state may have been built on a different tree.
+            if CHECK_HINT
+                && (prev_i >= i
+                    || vector.get(prev) != Some(digit)
+                    || vector.rank(digit, prev) != Some(prev_i))
+            {
+                return None;
+            }
+            vector.select_after(digit, i, prev, prev_i)?
+        };
+        entry.prev = position;
+        entry.prev_i = i;
+        occurrence = position.checked_sub(begin)?;
+    }
+    Some(occurrence)
+}
+
 fn select_cursor_from_path<RS: WTSupport>(
     levels: &[RS],
     len: usize,
     digit_at_shift: impl Fn(usize) -> u8,
 ) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
-    // Per level: (digit, begin, rank_begin, previous position, previous occurrence index).
-    let mut path = [(0, 0, 0, 0, usize::MAX); MAX_QUAD_LEVELS];
+    let SelectCursorState {
+        mut path,
+        depth,
+        remaining,
+    } = select_cursor_state_from_path::<RS, MAX_QUAD_LEVELS>(levels, len, digit_at_shift)?;
+    Some(remaining.map(move |occurrence| {
+        select_cursor_step::<RS, false>(levels, &mut path[..depth], occurrence)
+            .expect("the cursor only selects occurrences in the symbol's rank interval")
+    }))
+}
+
+fn select_cursor_state_from_path<RS: WTSupport, const N: usize>(
+    levels: &[RS],
+    len: usize,
+    digit_at_shift: impl Fn(usize) -> u8,
+) -> Option<SelectCursorState<N>> {
+    let depth = levels.len();
+    if depth > MAX_QUAD_LEVELS {
+        return None;
+    }
+    let mut path = [SelectLevel::default(); N];
     let (mut begin, mut end) = (0, len);
-    for (level, (vector, entry)) in levels.iter().zip(path.get_mut(..levels.len())?).enumerate() {
-        let digit = digit_at_shift(2 * (levels.len() - 1 - level));
+    for (level, (vector, entry)) in levels.iter().zip(path.get_mut(..depth)?).enumerate() {
+        let digit = digit_at_shift(2 * (depth - 1 - level));
         let rank_begin = vector.rank(digit, begin)?;
-        entry.0 = digit;
-        entry.1 = begin;
-        entry.2 = rank_begin;
+        *entry = SelectLevel {
+            digit,
+            begin,
+            rank_begin,
+            prev: 0,
+            prev_i: usize::MAX,
+        };
         let offset = vector.occs_smaller(digit)?;
         begin = offset + rank_begin;
         end = offset + vector.rank(digit, end)?;
     }
+    Some(SelectCursorState {
+        path,
+        depth,
+        remaining: 0..end.checked_sub(begin)?,
+    })
+}
 
-    Some((0..end.checked_sub(begin)?).map(move |mut occurrence| {
-        for (vector, (digit, begin, rank_begin, prev, prev_i)) in
-            levels.iter().zip(&mut path[..levels.len()]).rev()
-        {
-            let i = *rank_begin + occurrence;
-            *prev = vector
-                .select_after(*digit, i, *prev, *prev_i)
-                .expect("the cursor only selects occurrences in the symbol's rank interval");
-            *prev_i = i;
-            occurrence = *prev - *begin;
-        }
-        occurrence
-    }))
+impl<T, RS: WTSupport, const P: bool> select_cursor_source::Sealed for QWaveletTree<T, RS, P> {}
+
+impl<T, RS: WTSupport, const P: bool> SelectCursorSource for QWaveletTree<T, RS, P> {
+    fn select_cursor_next<const N: usize>(
+        &self,
+        state: &mut SelectCursorState<N>,
+    ) -> Option<usize> {
+        let levels = self.qvs.get(..self.n_levels).unwrap_or_default();
+        state.next(levels)
+    }
 }
 
 /// The generic RS is the data structure we use to index a quaternary
@@ -217,7 +365,14 @@ where
             },
         }
     }
+}
 
+impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> QWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
+where
+    T: WTIndexable,
+    usize: AsPrimitive<T>,
+    RS: WTSupport,
+{
     /// Iterates the positions of `symbol` in ascending order without allocating.
     ///
     /// Returns `None` for an empty tree or a symbol above the largest stored
@@ -231,14 +386,36 @@ where
     /// assert!(qwt.select_cursor(1).unwrap().eq([0, 2, 4]));
     /// ```
     pub fn select_cursor(&self, symbol: T) -> Option<impl ExactSizeIterator<Item = usize> + '_> {
+        let (levels, digits) = self.select_path(symbol)?;
+        select_cursor_from_path(levels, self.n, digits)
+    }
+
+    /// Creates detachable select state without allocating, with the same symbol
+    /// handling as [`Self::select_cursor`]. Returns `None` if the path exceeds `N`
+    /// levels (16 levels suffice for `u32`).
+    ///
+    /// ```
+    /// use qwt::QWT256;
+    ///
+    /// let tree = QWT256::from(vec![1u32, 0, 1, 1]);
+    /// let mut cursor = tree.select_state::<16>(1).unwrap();
+    /// assert_eq!(cursor.next_in(&tree), Some(0));
+    /// let (tree, mut cursor) = (tree, cursor);
+    /// assert!(cursor.skip_to(2));
+    /// assert_eq!(cursor.next_in(&tree), Some(3));
+    /// assert_eq!(cursor.next_in(&tree), None);
+    /// ```
+    pub fn select_state<const N: usize>(&self, symbol: T) -> Option<SelectCursorState<N>> {
+        let (levels, digits) = self.select_path(symbol)?;
+        select_cursor_state_from_path(levels, self.n, digits)
+    }
+
+    fn select_path(&self, symbol: T) -> Option<(&[RS], impl Fn(usize) -> u8)> {
         if self.is_empty() || symbol > self.sigma {
             return None;
         }
-
         let levels = self.qvs.get(..self.n_levels)?;
-        select_cursor_from_path(levels, self.n, move |shift| {
-            ((symbol >> shift).as_() & 3) as u8
-        })
+        Some((levels, move |shift| ((symbol >> shift).as_() & 3) as u8))
     }
 
     /// Returns the length of the indexed sequence.
@@ -490,6 +667,9 @@ where
     #[must_use]
     #[inline(always)]
     pub unsafe fn rank_prefetch_unchecked(&self, symbol: T, i: usize) -> usize {
+        if self.n_levels == 0 {
+            return 0;
+        }
         if WITH_PREFETCH_SUPPORT {
             let _ = self.rank_prefetch_superblocks_unchecked(symbol, i);
         }
@@ -568,7 +748,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> OccsRangeUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Iter<'a>
         = OccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
@@ -585,12 +765,12 @@ where
     fn occs_range<R: RangeBounds<usize>>(&self, range: R) -> Option<Self::Iter<'_>> {
         let start = match range.start_bound() {
             Bound::Included(start) => *start,
-            Bound::Excluded(start) => *start + 1,
+            Bound::Excluded(start) => start.checked_add(1)?,
             Bound::Unbounded => 0,
         };
 
         let end = match range.end_bound() {
-            Bound::Included(end) => *end + 1,
+            Bound::Included(end) => end.checked_add(1)?,
             Bound::Excluded(end) => *end,
             Bound::Unbounded => self.n,
         };
@@ -644,7 +824,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> Iterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = (T, usize);
 
@@ -692,7 +872,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> RankUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the rank of `symbol` up to position `i` **excluded**.
     ///
@@ -751,6 +931,9 @@ where
 
     #[inline(always)]
     unsafe fn rank_unchecked(&self, symbol: Self::Item, i: usize) -> usize {
+        if self.n_levels == 0 {
+            return 0;
+        }
         let mut shift: i64 = (2 * (self.n_levels - 1)) as i64;
         let mut cur_i = i;
         let mut cur_p = 0;
@@ -780,7 +963,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> AccessUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = T;
 
@@ -860,7 +1043,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> SelectUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the position of the `i+1`-th occurrence of symbol `symbol`.
     ///
@@ -885,7 +1068,7 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if symbol > self.sigma {
+        if symbol > self.sigma || i >= self.n {
             return None;
         }
 
@@ -955,7 +1138,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
@@ -979,7 +1162,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,

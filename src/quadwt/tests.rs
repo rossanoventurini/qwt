@@ -44,6 +44,17 @@ fn select_cursor_falls_back_to_select_across_long_gaps() {
         }
         let qwt = QWaveletTree::<_, RS>::from(data);
         assert!(qwt.select_cursor(250).unwrap().eq(positions));
+        let mut cursor = qwt.select_state::<4>(250).unwrap();
+        assert!(cursor.skip_to(1));
+        assert_eq!(cursor.next_in(&qwt), Some(positions[1]));
+        assert!(cursor.skip_to(5));
+        assert!(!cursor.skip_to(4));
+        assert_eq!(cursor.len(), 3);
+        assert_eq!(cursor.next_in(&qwt), Some(positions[5]));
+        assert_eq!(cursor.next_in(&qwt), Some(positions[6]));
+        assert_eq!(cursor.next_in(&qwt), Some(positions[7]));
+        assert!(!cursor.skip_to(usize::MAX));
+        assert_eq!(cursor.next_in(&qwt), None);
     }
     check::<crate::RSQVector256>();
     check::<RSQVector512>();
