@@ -61,15 +61,15 @@ where
             return Err(Unsupported);
         }
         let n = word(header, 8)?;
-        let sigma_raw = word(header, 16)?;
-        let sigma: T = sigma_raw.as_();
+        let sigma_raw = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let sigma: T = num_traits::cast(sigma_raw).ok_or(Invalid)?;
         let n_levels = usize::from(u16::from_le_bytes(header[24..26].try_into().unwrap()));
         let expected_levels = if n == 0 {
             0
         } else {
             (msb(sigma) + 1).div_ceil(2) as usize
         };
-        if sigma.as_() != sigma_raw || (n == 0 && sigma_raw != 0) || n_levels != expected_levels {
+        if (n == 0 && sigma_raw != 0) || n_levels != expected_levels {
             return Err(Invalid);
         }
         let dir_end = HEADER + LEVEL * n_levels;
@@ -80,13 +80,13 @@ where
         }
 
         // Follow the maximum-symbol path only after every level's counts are validated.
-        let (mut start, mut end, mut actual_sigma) = (0, n, 0usize);
+        let (mut start, mut end, mut actual_sigma) = (0, n, 0u64);
         for level in &qvs {
             for digit in (0..4).rev() {
                 let lo = level.rank(digit, start).ok_or(Invalid)?;
                 let hi = level.rank(digit, end).ok_or(Invalid)?;
                 if hi > lo {
-                    actual_sigma = (actual_sigma << 2) | usize::from(digit);
+                    actual_sigma = (actual_sigma << 2) | u64::from(digit);
                     let offset = level.occs_smaller(digit).ok_or(Invalid)?;
                     (start, end) = (offset + lo, offset + hi);
                     break;
@@ -119,16 +119,13 @@ where
     /// Returns an error if the tree's dimensions or maximum symbol do not fit the format.
     /// This is not a validator for trees obtained by deserializing untrusted input.
     pub fn to_qwtb_bytes(&self) -> Result<Vec<u8>, QwtbError> {
-        let sigma: usize = self.sigma.as_();
+        let sigma: u64 = num_traits::cast(self.sigma).ok_or(QwtbError::Invalid)?;
         let expected_levels = if self.n == 0 {
             0
         } else {
             (msb(self.sigma) + 1).div_ceil(2) as usize
         };
-        if sigma.as_() != self.sigma
-            || (self.n == 0 && sigma != 0)
-            || self.n_levels != expected_levels
-        {
+        if (self.n == 0 && sigma != 0) || self.n_levels != expected_levels {
             return Err(QwtbError::Invalid);
         }
         let levels = self.qvs.get(..self.n_levels).ok_or(QwtbError::Invalid)?;
@@ -144,11 +141,11 @@ where
 
 pub(super) fn plain_header<T, const B: usize>(
     n: usize,
-    sigma: usize,
+    sigma: u64,
     levels: usize,
 ) -> Result<Vec<u8>, QwtbError> {
     let mut bytes = encode_header::<T, B>(b"QWTB", n, LEVEL * levels)?;
-    write_word(&mut bytes, 16, sigma);
+    bytes[16..24].copy_from_slice(&sigma.to_le_bytes());
     write_short(&mut bytes, 24, levels)?;
     Ok(bytes)
 }

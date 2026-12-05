@@ -45,7 +45,8 @@ pub struct MappedBuildOptions<'a> {
 /// Build a plain QWTB v1 file from a stream of little-endian `u32` symbols.
 ///
 /// `B` must be 256 or 512. No owned tree or complete encoded buffer is built.
-/// The file is synced and installed without overwriting an existing destination.
+/// An occupied destination is rejected before reading the input. The file is
+/// synced and installed without overwriting an existing destination.
 /// The destination directory must have space for the index independently of the
 /// scratch quota. The parent directory is not synced for crash durability.
 ///
@@ -295,6 +296,11 @@ fn build<const B: usize, R: Read>(
     if !matches!(B, 256 | 512) {
         return Err(format_error(QwtbError::Unsupported));
     }
+    match output.symlink_metadata() {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     // At most one reader, four partition writers, and six payload writers coexist.
     let capacity = (options.io_buffer_bytes / 11).min(64 * 1024);
     let mut sigma = 0;
@@ -417,7 +423,7 @@ fn build<const B: usize, R: Read>(
         };
         (
             levels,
-            plain_header::<u32, B>(n, sigma as usize, levels),
+            plain_header::<u32, B>(n, u64::from(sigma), levels),
             LEVEL,
             Vec::new(),
         )

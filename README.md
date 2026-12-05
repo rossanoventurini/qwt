@@ -289,10 +289,12 @@ the optional prefetch tables are not stored. For example:
 
 ```rust,no_run
 use qwt::QWT512;
+use std::io::Write;
 
 let tree = QWT512::from(vec![2u32, 19, 2, 241]);
 let bytes = tree.to_qwtb_bytes().unwrap();
-std::fs::write("index.qwtb", bytes).unwrap();
+let mut file = std::fs::File::create_new("index.qwtb").unwrap();
+file.write_all(&bytes).unwrap();
 ```
 
 The encoders hold the complete file in memory. The returned `Vec<u8>` is not

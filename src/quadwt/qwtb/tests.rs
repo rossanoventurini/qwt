@@ -49,13 +49,8 @@ fn encoder_handles_empty_zero_and_max_symbols() {
     assert_eq!(empty.len(), HEADER);
     assert_eq!(View::from_bytes(&empty).unwrap().len(), 0);
 
-    for symbol in [0, u64::MAX] {
-        let bytes = crate::QWT256::from(vec![symbol]).to_qwtb_bytes();
-        if symbol == u64::MAX && usize::BITS < 64 {
-            assert_eq!(bytes, Err(QwtbError::Invalid));
-            continue;
-        }
-        let bytes = bytes.unwrap();
+    for symbol in [0, 1 << 32, u64::MAX] {
+        let bytes = crate::QWT256::from(vec![symbol]).to_qwtb_bytes().unwrap();
         let mut storage = vec![0; bytes.len() + 63];
         let start = storage.as_ptr().align_offset(64);
         storage[start..start + bytes.len()].copy_from_slice(&bytes);
@@ -63,13 +58,14 @@ fn encoder_handles_empty_zero_and_max_symbols() {
         assert_eq!(view.get(0), Some(symbol));
         assert_eq!(view.rank(symbol, 1), Some(1));
         assert_eq!(view.select(symbol, 0), Some(0));
+        assert!(view.occs_range(..).unwrap().eq([(symbol, 1)]));
     }
 }
 
 #[test]
 fn encoder_rejects_symbols_too_wide_for_reader() {
     let mut tree = QWT512::from(vec![0u128]);
-    tree.sigma = 1u128 << usize::BITS;
+    tree.sigma = 1u128 << u64::BITS;
     assert_eq!(tree.to_qwtb_bytes(), Err(QwtbError::Invalid));
 }
 
@@ -181,4 +177,13 @@ fn empty_view_has_no_levels_and_handles_queries() {
     assert_eq!(view.rank(0, 0), Some(0));
     assert_eq!(unsafe { view.rank_prefetch_unchecked(0, 0) }, 0);
     assert_eq!(view.select(0, 0), None);
+}
+
+#[test]
+fn range_occurrences_preserve_wide_symbols() {
+    let tree = QWT512::from(vec![1u64 << 32, u64::MAX, 1]);
+    assert!(tree
+        .occs_range(..)
+        .unwrap()
+        .eq([(1, 1), (1 << 32, 1), (u64::MAX, 1)]));
 }
