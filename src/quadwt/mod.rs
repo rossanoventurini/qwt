@@ -53,6 +53,15 @@ use std::ops::{Bound, Range, RangeBounds, Shl, Shr};
 
 pub mod huffqwt;
 
+mod qwtb;
+pub use qwtb::{QwtView, QwtbError};
+
+mod mapped_build;
+pub use mapped_build::{
+    hqwb_workspace_bytes, write_hqwb, write_hqwb_from_file, write_hqwb_from_file_with_alphabet,
+    write_qwtb, write_qwtb_from_file, MappedBuildOptions, MappedBuildStats,
+};
+
 mod prefetch_support;
 use crate::quadwt::prefetch_support::PrefetchSupport;
 
@@ -240,7 +249,14 @@ where
             ((symbol >> shift).as_() & 3) as u8
         })
     }
+}
 
+impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> QWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>
+where
+    T: WTIndexable,
+    usize: AsPrimitive<T>,
+    RS: WTSupport,
+{
     /// Returns the length of the indexed sequence.
     ///
     /// # Examples
@@ -490,6 +506,9 @@ where
     #[must_use]
     #[inline(always)]
     pub unsafe fn rank_prefetch_unchecked(&self, symbol: T, i: usize) -> usize {
+        if self.n_levels == 0 {
+            return 0;
+        }
         if WITH_PREFETCH_SUPPORT {
             let _ = self.rank_prefetch_superblocks_unchecked(symbol, i);
         }
@@ -568,7 +587,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> OccsRangeUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Iter<'a>
         = OccsRangeIter<'a, T, RS, WITH_PREFETCH_SUPPORT>
@@ -585,12 +604,12 @@ where
     fn occs_range<R: RangeBounds<usize>>(&self, range: R) -> Option<Self::Iter<'_>> {
         let start = match range.start_bound() {
             Bound::Included(start) => *start,
-            Bound::Excluded(start) => *start + 1,
+            Bound::Excluded(start) => start.checked_add(1)?,
             Bound::Unbounded => 0,
         };
 
         let end = match range.end_bound() {
-            Bound::Included(end) => *end + 1,
+            Bound::Included(end) => end.checked_add(1)?,
             Bound::Excluded(end) => *end,
             Bound::Unbounded => self.n,
         };
@@ -621,7 +640,7 @@ where
         stack.push(OccsRangeFrame {
             range,
             level: 0,
-            bit_path: 0,
+            bit_path: T::zero(),
         });
 
         OccsRangeIter { tree: self, stack }
@@ -630,13 +649,13 @@ where
 
 pub struct OccsRangeIter<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> {
     tree: &'a QWaveletTree<T, RS, WITH_PREFETCH_SUPPORT>,
-    stack: Vec<OccsRangeFrame>,
+    stack: Vec<OccsRangeFrame<T>>,
 }
 
-struct OccsRangeFrame {
+struct OccsRangeFrame<T> {
     range: Range<usize>,
     level: usize,
-    bit_path: usize,
+    bit_path: T,
 }
 
 impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> Iterator
@@ -644,7 +663,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> Iterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = (T, usize);
 
@@ -653,7 +672,7 @@ where
         while let Some(cur) = self.stack.pop() {
             // have we reached the bottom of the tree?
             if cur.level == self.tree.n_levels {
-                return Some((cur.bit_path.as_(), cur.range.end - cur.range.start));
+                return Some((cur.bit_path, cur.range.end - cur.range.start));
             }
 
             // SAFETY: we necessarily find a leaf above before running out of levels
@@ -676,7 +695,7 @@ where
                 let frame = OccsRangeFrame {
                     range: offset + lo..offset + hi,
                     level: cur.level + 1,
-                    bit_path: (cur.bit_path << 2) | (bit as usize),
+                    bit_path: (cur.bit_path << 2) | (bit as usize).as_(),
                 };
 
                 self.stack.push(frame);
@@ -692,7 +711,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> RankUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the rank of `symbol` up to position `i` **excluded**.
     ///
@@ -751,6 +770,9 @@ where
 
     #[inline(always)]
     unsafe fn rank_unchecked(&self, symbol: Self::Item, i: usize) -> usize {
+        if self.n_levels == 0 {
+            return 0;
+        }
         let mut shift: i64 = (2 * (self.n_levels - 1)) as i64;
         let mut cur_i = i;
         let mut cur_p = 0;
@@ -780,7 +802,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> AccessUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type Item = T;
 
@@ -860,7 +882,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> SelectUnsigned
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     /// Returns the position of the `i+1`-th occurrence of symbol `symbol`.
     ///
@@ -885,7 +907,7 @@ where
 
     #[inline(always)]
     fn select(&self, symbol: Self::Item, i: usize) -> Option<usize> {
-        if symbol > self.sigma {
+        if symbol > self.sigma || i >= self.n {
             return None;
         }
 
@@ -955,7 +977,7 @@ impl<T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
@@ -979,7 +1001,7 @@ impl<'a, T, RS, const WITH_PREFETCH_SUPPORT: bool> IntoIterator
 where
     T: WTIndexable,
     usize: AsPrimitive<T>,
-    RS: RSforWT,
+    RS: WTSupport,
 {
     type IntoIter = WTIterator<
         T,
