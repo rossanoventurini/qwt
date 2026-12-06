@@ -22,11 +22,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 #[derive(Copy, Clone, Default, Eq, PartialEq, Serialize, MemSize, MemDbg, Deserialize, Debug)]
 #[mem_size(flat)]
 #[repr(C, align(64))]
-struct DataLine {
+#[doc(hidden)]
+pub struct DataLine {
     words: [u128; 4],
 }
 
 impl DataLine {
+    #[cfg(not(target_endian = "little"))]
+    pub(crate) fn words(&self) -> &[u128; 4] {
+        &self.words
+    }
+
     const MASK: u128 = 3;
 
     const REPEATEDSYMB: [u128; 2] = [
@@ -130,10 +136,19 @@ impl RankQuad for DataLine {
 
 // The trait SelectQuad is not implemented because RSSupport needs to it by hand :-)
 
-#[derive(Clone, Default, Eq, PartialEq, Serialize, MemSize, MemDbg, Debug)]
-pub struct QVector {
-    data: Box<[DataLine]>,
+#[derive(Clone, Eq, PartialEq, Serialize, MemSize, MemDbg, Debug)]
+pub struct QVector<D = Box<[DataLine]>> {
+    data: D,
     position: usize,
+}
+
+impl Default for QVector {
+    fn default() -> Self {
+        Self {
+            data: Box::default(),
+            position: 0,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for QVector {
@@ -156,7 +171,7 @@ impl<'de> Deserialize<'de> for QVector {
     }
 }
 
-impl QVector {
+impl<D: AsRef<[DataLine]>> QVector<D> {
     /// Check if the vector is empty.
     ///
     /// # Examples
@@ -182,7 +197,9 @@ impl QVector {
     pub fn len(&self) -> usize {
         self.position >> 1
     }
+}
 
+impl QVector {
     /// Return an iterator over the values in the quad vector.
     ///
     /// # Examples
@@ -201,7 +218,7 @@ impl QVector {
     }
 }
 
-impl AccessQuad for QVector {
+impl<D: AsRef<[DataLine]>> AccessQuad for QVector<D> {
     /// Access the `i`th value in the quaternary vector.
     ///
     /// # Safety
@@ -222,7 +239,7 @@ impl AccessQuad for QVector {
 
         let line = i >> 8;
         let pos_in_last_line = i & 255;
-        let line = self.data.get_unchecked(line);
+        let line = self.data.as_ref().get_unchecked(line);
 
         line.get_unchecked(pos_in_last_line)
     }
