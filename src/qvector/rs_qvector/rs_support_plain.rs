@@ -123,6 +123,10 @@ impl<const B_SIZE: usize> RSSupport for RSSupportPlain<B_SIZE> {
         }
     }
 
+    fn covers(&self, len: usize) -> bool {
+        self.superblocks.len() == Self::superblock_index(len) + 1
+    }
+
     /// Returns the number of occurrences of `symbol` up to the beginning
     /// of the block that contains position `i`.
     #[inline(always)]

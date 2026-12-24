@@ -8,7 +8,7 @@ use mem_dbg::{MemDbg, MemSize};
 use num_traits::int::PrimInt;
 use num_traits::{AsPrimitive, Unsigned};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 // Traits
 use crate::{AccessQuad, RankQuad, SelectQuad, WTSupport};
@@ -26,11 +26,55 @@ const SELECT_AFTER_MAX_LINES: usize = 4;
 
 /// The generic `S` is the data structure used to provide rank/select
 /// support at the level of blocks.
-#[derive(Default, Clone, PartialEq, Debug, Serialize, MemSize, MemDbg, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, MemSize, MemDbg)]
 pub struct RSQVector<S> {
     qv: QVector,
     rs_support: S,
     n_occs_smaller: [usize; 5], // for each symbol c, store the number of occurrences of in qv of symbols smaller than c. We store 5 (instead of 4) counters so we can use them to compute also the number of occurrences of each symbol without branches.
+}
+
+impl<S: RSSupport> Default for RSQVector<S> {
+    /// The empty vector, with the rank/select support that queries rely on.
+    fn default() -> Self {
+        Self::from(QVector::default())
+    }
+}
+
+impl<'de, S: RSSupport + Deserialize<'de>> Deserialize<'de> for RSQVector<S> {
+    /// Checks that the support has the counters for every position of the
+    /// vector, so that `rank` on a deserialized value cannot read out of bounds.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "RSQVector")]
+        struct RSQVectorSerde<S> {
+            qv: QVector,
+            rs_support: S,
+            n_occs_smaller: [usize; 5],
+        }
+
+        let RSQVectorSerde {
+            qv,
+            rs_support,
+            n_occs_smaller,
+        } = RSQVectorSerde::<S>::deserialize(deserializer)?;
+
+        // Rebuild empty vectors: earlier releases serialized default ones
+        // without any counters.
+        if qv.is_empty() {
+            return Ok(Self::from(qv));
+        }
+        if !rs_support.covers(qv.len()) {
+            return Err(serde::de::Error::custom(
+                "RSQVector rank support does not match its length",
+            ));
+        }
+
+        Ok(Self {
+            qv,
+            rs_support,
+            n_occs_smaller,
+        })
+    }
 }
 
 impl<S> RSQVector<S> {
@@ -517,6 +561,13 @@ pub trait RSSupport {
 
     fn new(qv: &QVector) -> Self;
 
+    /// Returns whether this support can answer `rank_block` for every position
+    /// up to `len` included. Used to validate deserialized data.
+    #[doc(hidden)]
+    fn covers(&self, _len: usize) -> bool {
+        true
+    }
+
     /// Returns the number of occurrences of `SYMBOL` up to the beginning
     /// of the block that contains position `i`.
     ///
@@ -688,3 +739,6 @@ mod tests {
     #[instantiate_tests(<RSQVector512>)]
     mod testp512 {}
 }
+
+#[cfg(test)]
+mod invariant_tests;
